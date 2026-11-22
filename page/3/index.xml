@@ -1,0 +1,608 @@
+<?xml-stylesheet href="/rss.xsl" type="text/xsl"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>至轩的博客 on Zhixuan&#39;s Blog</title>
+    <link>http://localhost:1313/</link>
+    <description>Recent content in 至轩的博客 on Zhixuan&#39;s Blog</description>
+    <generator>Hugo -- gohugo.io</generator>
+    <language>zh</language>
+    <lastBuildDate>Sun, 08 Nov 2026 00:00:00 +0000</lastBuildDate>
+    
+        <atom:link href="http://localhost:1313/index.xml" rel="self" type="application/rss+xml" />
+    
+    
+    
+        <item>
+        <title>Scheduler, and KV transfer in disaggregated prefill</title>
+        <link>http://localhost:1313/llm/scheduler/</link>
+        <pubDate>Sat, 06 Jun 2026 00:00:00 +0000</pubDate>
+        
+        <guid>http://localhost:1313/llm/scheduler/</guid>
+        <description>Zhixuan&#39;s Blog http://localhost:1313/llm/scheduler/ -&lt;h2 id=&#34;1-scheduler&#34;&gt;1. Scheduler&lt;/h2&gt;
+&lt;p&gt;&lt;code&gt;Scheduler&lt;/code&gt; (&lt;code&gt;vllm/v1/core/sched/scheduler.py&lt;/code&gt;) is the central resource allocator for vLLM&amp;rsquo;s v1 engine. Each iteration it decides which requests run, how many tokens each gets, and which KV cache blocks to (re-)use. It owns two queues — &lt;code&gt;self.waiting&lt;/code&gt; and &lt;code&gt;self.running&lt;/code&gt; — plus a &lt;code&gt;KVCacheManager&lt;/code&gt; for block allocation and an optional &lt;code&gt;KVConnectorBase_V1&lt;/code&gt; for cross-node KV transfer. The scheduler has no notion of a distinct &amp;ldquo;prefill phase&amp;rdquo; or &amp;ldquo;decode phase&amp;rdquo;; every request is simply tracked by &lt;code&gt;num_computed_tokens&lt;/code&gt; and &lt;code&gt;num_tokens_with_spec&lt;/code&gt;, and the scheduler&amp;rsquo;s job is to close the gap between them.&lt;/p&gt;
+&lt;h3 id=&#34;11-terminology--token-counts-on-a-request&#34;&gt;1.1. Terminology — token counts on a &lt;code&gt;Request&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;The scheduling algorithm is intentionally uniform across prefill, chunked prefill, decode, and speculative decoding. That uniformity depends on a handful of per-request counters. All of them live on &lt;code&gt;Request&lt;/code&gt; (&lt;code&gt;vllm/v1/request.py&lt;/code&gt;):&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Field&lt;/th&gt;
+					&lt;th&gt;Meaning&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_prompt_tokens&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Length of the initial prompt. Immutable after admission.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_tokens&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;len(prompt) + len(output_token_ids)&lt;/code&gt; — everything already &amp;ldquo;committed&amp;rdquo; to the request. Property, not a stored field.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_tokens_with_spec&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;num_tokens + len(spec_token_ids)&lt;/code&gt; — the target the scheduler tries to catch up to this step.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_computed_tokens&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Tokens whose KV has been (or is being) produced. Advanced &lt;em&gt;eagerly&lt;/em&gt; by &lt;code&gt;_update_after_schedule&lt;/code&gt; using the &lt;em&gt;scheduled&lt;/em&gt; count; corrected downward by &lt;code&gt;update_from_output&lt;/code&gt; when spec-decode draft tokens are rejected or a KV load fails.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_new_tokens&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Per-step delta the scheduler assigns to this request. Starts as &lt;code&gt;num_tokens_with_spec + num_output_placeholders - num_computed_tokens&lt;/code&gt;, then is clipped by &lt;code&gt;token_budget&lt;/code&gt;, &lt;code&gt;long_prefill_token_threshold&lt;/code&gt;, and &lt;code&gt;max_model_len - 1 - num_computed_tokens&lt;/code&gt;.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_output_placeholders&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Async-scheduling reservation: tokens that have been scheduled but whose sample has not yet come back. Included optimistically in &lt;code&gt;num_computed_tokens&lt;/code&gt;; corrected on rejection.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_external_computed_tokens&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Tokens claimed from a remote KV cache via connector (P/D disaggregation). Recorded when &lt;code&gt;get_num_new_matched_tokens&lt;/code&gt; returns a non-zero count.&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;num_cached_tokens&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Tokens with prefix-cache hits (local + external), stamped once when the request first runs.&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;Loop invariant: each step tries to shrink &lt;code&gt;num_tokens_with_spec - num_computed_tokens&lt;/code&gt;. Ordinary decode has gap = 1 (+ any spec drafts); prompt prefill has gap = many, and chunked prefill slices it across steps.&lt;/p&gt;
+&lt;h3 id=&#34;12-call-stack-per-enginecore-step&#34;&gt;1.2. Call stack per &lt;code&gt;EngineCore&lt;/code&gt; step&lt;/h3&gt;
+&lt;p&gt;The whole per-iteration flow, with the scheduler methods that matter (&lt;code&gt;[§n.n]&lt;/code&gt; cross-references the sections below; KV-connector hooks are highlighted with &lt;code&gt;▶&lt;/code&gt;):&lt;/p&gt;
+&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;EngineCore.step()
+│
+├── Scheduler.schedule()                                                          [§1.4]
+│   │
+│   ├── Pass 1 — RUNNING queue
+│   │   └── kv_cache_manager.allocate_slots(...)                                  (may preempt)
+│   │
+│   ├── Pass 2 — WAITING queue                                                    (skipped if Pass 1 preempted)
+│   │   ├── if status == WAITING_FOR_REMOTE_KVS:
+│   │   │       _update_waiting_for_remote_kv(request)                            [§1.6]
+│   │   │       └── (re-enters as WAITING or PREEMPTED once transfer done)
+│   │   ├── if request.num_computed_tokens == 0:                                   (first-touch path)
+│   │   │   ├── new_computed_blocks, num_local_hit
+│   │   │   │       = kv_cache_manager.get_computed_blocks(request)
+│   │   │   └── ▶ connector.get_num_new_matched_tokens(request, num_local_hit)    [§1.6]
+│   │   │           → (ext_tokens, load_kv_async)
+│   │   ├── else: (resumed after async KV recv — num_computed_tokens already set)
+│   │   ├── num_new_tokens = (0 if load_kv_async else num_tokens - num_computed)
+│   │   ├── kv_cache_manager.allocate_slots(...)
+│   │   ├── ▶ connector.update_state_after_alloc(request, blocks, ext_tokens)     [§1.6]
+│   │   └── if load_kv_async: status = WAITING_FOR_REMOTE_KVS; skip
+│   │
+│   ├── Build SchedulerOutput
+│   │
+│   ├── ▶ connector.build_connector_meta(scheduler_output)                        [§1.6]
+│   │       → scheduler_output.kv_connector_metadata
+│   │
+│   └── _update_after_schedule(scheduler_output) (eager advance)                  [§1.5]
+│
+├── model_executor.execute_model(scheduler_output)
+│   ├── worker binds kv_connector_metadata, kicks off start_load_kv (if any)
+│   ├── forward + sample
+│   └── returns ModelRunnerOutput
+│         { sampled_token_ids, logprobs, pooler_output,
+│           kv_connector_output: { finished_sending, finished_recving,
+│                                  invalid_block_ids, kv_connector_stats } }
+│
+└── Scheduler.update_from_output(scheduler_output, model_runner_output)           [§1.7]
+    │
+    ├── Phase A — KV-load failures
+    │
+    ├── Phase B — per-request reconciliation (loop over num_scheduled_tokens)
+    │   ├── Correct num_accepted, num_rejected,                                   (spec-decode correction)
+    │   │           num_computed_tokens, num_output_placeholders
+    │   ├── _update_request_with_output(req, generated_ids)
+    │   ├── if stopped: _free_request(req)
+    │   │       └── ▶ connector.request_finished(...)                             [§1.6]
+    │   └── build EngineCoreOutput per client
+    │
+    ├── Phase C — post-loop
+    │   └── _update_from_kv_xfer_finished(kv_connector_output)                    [§1.6]
+    │       └── ▶ connector.update_connector_output(...)
+    │
+    └── return dict[client_index → EngineCoreOutputs] to frontend
+&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;The split &lt;code&gt;_update_after_schedule&lt;/code&gt; ⇄ &lt;code&gt;update_from_output&lt;/code&gt; is deliberate: the former eagerly advances counters so the &lt;em&gt;next&lt;/em&gt; step can plan against the current forward pass (chunked prefill, async scheduling); the latter &lt;strong&gt;corrects any over-estimates&lt;/strong&gt; — spec-decode rejections and failed KV loads — once the model result is known.&lt;/p&gt;
+&lt;h3 id=&#34;13-add_request--request-enters-the-system&#34;&gt;1.3. &lt;code&gt;add_request&lt;/code&gt; — request enters the system&lt;/h3&gt;
+&lt;p&gt;A &lt;code&gt;Request&lt;/code&gt; is constructed from an &lt;code&gt;EngineCoreRequest&lt;/code&gt;, pushed onto &lt;code&gt;self.waiting&lt;/code&gt;, and registered in &lt;code&gt;self.requests&lt;/code&gt;. Status: &lt;code&gt;WAITING&lt;/code&gt;. &lt;code&gt;num_computed_tokens = 0&lt;/code&gt;; &lt;code&gt;num_cached_tokens = -1&lt;/code&gt; (sentinel — filled in on first scheduling).&lt;/p&gt;
+&lt;h3 id=&#34;14-schedule--the-two-pass-loop&#34;&gt;1.4. &lt;code&gt;schedule()&lt;/code&gt; — the two-pass loop&lt;/h3&gt;
+&lt;p&gt;The main loop runs in two sequential passes, sharing a single &lt;code&gt;token_budget = max_num_scheduled_tokens&lt;/code&gt;:&lt;/p&gt;
+&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;Pass 1 — running requests
+Pass 2 — waiting requests   (skipped entirely if any preemption occurred in Pass 1)
+&lt;/code&gt;&lt;/pre&gt;&lt;h4 id=&#34;pass-1-running-requests&#34;&gt;Pass 1: running requests&lt;/h4&gt;
+&lt;p&gt;Iterates &lt;code&gt;self.running&lt;/code&gt; in queue order. For each request, the number of new tokens to schedule is:&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_new_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_tokens_with_spec&lt;/span&gt; \
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;               &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_output_placeholders&lt;/span&gt; \
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;               &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_new_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;min&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_new_tokens&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;                     &lt;span style=&#34;color:#111&#34;&gt;long_prefill_token_threshold&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;                     &lt;span style=&#34;color:#111&#34;&gt;token_budget&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;                     &lt;span style=&#34;color:#111&#34;&gt;max_model_len&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;code&gt;num_tokens_with_spec&lt;/code&gt; includes speculative draft tokens, so this same formula covers ordinary decoding (gap = 1), chunked-prefill continuation (gap = many), and spec decoding (gap = 1 + drafts).&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;KV block allocation and preemption.&lt;/strong&gt; Omitted here — see the posts on KV cache / model runner. If &lt;code&gt;allocate_slots&lt;/code&gt; cannot find room, the scheduler preempts the lowest-priority running request and retries.&lt;/p&gt;
+&lt;h4 id=&#34;pass-2-waiting-requests&#34;&gt;Pass 2: waiting requests&lt;/h4&gt;
+&lt;p&gt;Skipped entirely if any preemption happened in Pass 1 (to avoid starving running requests further). Otherwise, peeks from &lt;code&gt;self.waiting&lt;/code&gt; in order. Several checks can defer a request (re-inserted at the head of the queue via &lt;code&gt;skipped_waiting_requests&lt;/code&gt;) rather than schedule it:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;WAITING_FOR_REMOTE_KVS&lt;/code&gt;&lt;/strong&gt;: KV transfer from a remote prefill node is still in flight. &lt;code&gt;_update_waiting_for_remote_kv&lt;/code&gt; is called; the request is either woken (status flipped back to &lt;code&gt;WAITING&lt;/code&gt;/&lt;code&gt;PREEMPTED&lt;/code&gt;) or re-parked.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;For requests that survive the checks, the scheduler resolves prefix-cache hits (only for first-touch requests — resumed async-load ones already have &lt;code&gt;num_computed_tokens &amp;gt; 0&lt;/code&gt;):&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# Local prefix cache hit&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;new_computed_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_local_hit&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;kv_cache_manager&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;get_computed_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# Remote prefix cache hit (KV connector, e.g. P/D disaggregation)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;ext_tokens&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;load_kv_async&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;get_num_new_matched_tokens&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_local_hit&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_local_hit&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;ext_tokens&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_new_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;0&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;load_kv_async&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;else&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;If &lt;code&gt;load_kv_async&lt;/code&gt; is True (the remote KV isn&amp;rsquo;t here yet), the scheduler still calls &lt;code&gt;allocate_slots&lt;/code&gt; — reserving destination blocks — then registers them with the connector via &lt;code&gt;update_state_after_alloc&lt;/code&gt; and parks the request as &lt;code&gt;WAITING_FOR_REMOTE_KVS&lt;/code&gt;. No forward-pass work is scheduled for the request this step.&lt;/p&gt;
+&lt;p&gt;Otherwise, after a successful &lt;code&gt;allocate_slots&lt;/code&gt;, the request transitions &lt;code&gt;WAITING → RUNNING&lt;/code&gt; (or &lt;code&gt;PREEMPTED → RUNNING&lt;/code&gt; for a resumption), and the sync-load path lets &lt;code&gt;update_state_after_alloc&lt;/code&gt; note the reserved blocks.&lt;/p&gt;
+&lt;h3 id=&#34;15-_update_after_schedule&#34;&gt;1.5. &lt;code&gt;_update_after_schedule&lt;/code&gt;&lt;/h3&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;def&lt;/span&gt; &lt;span style=&#34;color:#75af00&#34;&gt;_update_after_schedule&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;scheduler_output&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;):&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;num_scheduled_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;scheduler_output&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_scheduled_tokens&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;req_id&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;n&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_scheduled_tokens&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;items&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;():&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;requests&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;req_id&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;n&lt;/span&gt;         &lt;span style=&#34;color:#75715e&#34;&gt;# eager advance&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_req_ids&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;set&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;()&lt;/span&gt;                &lt;span style=&#34;color:#75715e&#34;&gt;# wiped so it doesn&amp;#39;t leak into the next output&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;Things to notice:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;Eager, not correct.&lt;/strong&gt; The advance uses the &lt;em&gt;scheduled&lt;/em&gt; count, not what the model actually accepts. Spec-decode rejection unwinds it in &lt;code&gt;update_from_output&lt;/code&gt;. Doing the advance here lets the next &lt;code&gt;schedule()&lt;/code&gt; see a chunked-prefill request as &amp;ldquo;already partially computed&amp;rdquo; without waiting for the model — this is what enables both chunked prefill and async scheduling to keep the GPU busy.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;finished_req_ids&lt;/code&gt; reset.&lt;/strong&gt; The set is populated by &lt;code&gt;_free_request&lt;/code&gt; during Phase B of the &lt;em&gt;previous&lt;/em&gt; &lt;code&gt;update_from_output&lt;/code&gt;, read once by this step&amp;rsquo;s &lt;code&gt;SchedulerOutput&lt;/code&gt;, and then cleared here in preparation for the next step.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;h3 id=&#34;16-kv-connector--scheduler-side-hooks&#34;&gt;1.6. KV connector — scheduler-side hooks&lt;/h3&gt;
+&lt;p&gt;At the five hook points marked &lt;code&gt;▶&lt;/code&gt; in the call stack, the scheduler talks to &lt;code&gt;KVConnectorBase_V1&lt;/code&gt; (role = &lt;code&gt;SCHEDULER&lt;/code&gt;). All are pure planning — no tensors, no GPU touching.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;&lt;code&gt;get_num_new_matched_tokens(request, num_local_hit) → (ext_tokens, load_kv_async)&lt;/code&gt;&lt;/strong&gt;&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;&lt;code&gt;update_state_after_alloc(request, blocks, num_external_tokens)&lt;/code&gt;&lt;/strong&gt;&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;&lt;code&gt;build_connector_meta(scheduler_output) → KVConnectorMetadata&lt;/code&gt;&lt;/strong&gt;&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;&lt;code&gt;_update_waiting_for_remote_kv(request) → bool&lt;/code&gt;&lt;/strong&gt; (scheduler-internal, connector-driven)&lt;/p&gt;
+&lt;p&gt;Runs at the top of the Pass-2 body when a request is &lt;code&gt;WAITING_FOR_REMOTE_KVS&lt;/code&gt;. Returns True iff the transfer completed since the last step — the check reads &lt;code&gt;self.finished_recving_kv_req_ids&lt;/code&gt;, which was populated by the &lt;em&gt;previous&lt;/em&gt; &lt;code&gt;update_from_output&lt;/code&gt;. On success:&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;block_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;kv_cache_manager&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;get_block_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request_id&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;min&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;len&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;block_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;block_size&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_tokens&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_computed&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;==&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_tokens&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;num_computed&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-=&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;                                &lt;span style=&#34;color:#75715e&#34;&gt;# leave at least one token to sample&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;kv_cache_manager&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;cache_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_computed&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_computed&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;The request is then flipped back to &lt;code&gt;WAITING&lt;/code&gt; (or &lt;code&gt;PREEMPTED&lt;/code&gt; for a resumption) and re-enters normal Pass-2 scheduling in the &lt;em&gt;same&lt;/em&gt; step, taking the &lt;code&gt;else&lt;/code&gt; branch that skips &lt;code&gt;get_computed_blocks&lt;/code&gt; — the blocks are already there.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;&lt;code&gt;_update_from_kv_xfer_finished(kv_connector_output)&lt;/code&gt;&lt;/strong&gt; (Phase C of &lt;code&gt;update_from_output&lt;/code&gt;)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;is&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;not&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;None&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;update_connector_output&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;kv_connector_output&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;req_id&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;kv_connector_output&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_recving&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;or&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;():&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_recving_kv_req_ids&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;add&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;req_id&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;     &lt;span style=&#34;color:#75715e&#34;&gt;# picked up next schedule()&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;req_id&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;kv_connector_output&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_sending&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;or&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;():&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;_free_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;requests&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;req_id&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;])&lt;/span&gt;         &lt;span style=&#34;color:#75715e&#34;&gt;# producer side: release deferred blocks&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;Two directions:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;finished_recving&lt;/code&gt;&lt;/strong&gt; on the &lt;em&gt;consumer&lt;/em&gt; (decode) node: unblocks &lt;code&gt;_update_waiting_for_remote_kv&lt;/code&gt; next step.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;finished_sending&lt;/code&gt;&lt;/strong&gt; on the &lt;em&gt;producer&lt;/em&gt; (prefill) node: releases blocks that &lt;code&gt;request_finished(...)&lt;/code&gt; had deferred (i.e. blocks that were held past request completion until the peer confirmed receipt).&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;&lt;code&gt;request_finished(request, block_ids) → (delay_free_blocks, kv_transfer_params)&lt;/code&gt;&lt;/strong&gt; (called from &lt;code&gt;_free_request&lt;/code&gt;)&lt;/p&gt;
+&lt;p&gt;The connector&amp;rsquo;s chance to &lt;em&gt;hold on to&lt;/em&gt; KV blocks past request finish. Returning &lt;code&gt;delay_free_blocks=True&lt;/code&gt; skips the immediate &lt;code&gt;_free_blocks&lt;/code&gt;; the blocks are freed later when &lt;code&gt;finished_sending&lt;/code&gt; reports the peer has consumed them. &lt;code&gt;kv_transfer_params&lt;/code&gt; (block ids, cluster id, host:port, DP rank, …) is shipped back with the &lt;code&gt;EngineCoreOutput&lt;/code&gt; so the decode side can locate the source.&lt;/p&gt;
+&lt;h3 id=&#34;17-update_from_outputscheduler_output-model_runner_output&#34;&gt;1.7. &lt;code&gt;update_from_output(scheduler_output, model_runner_output)&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;Three phases: fault handling, per-request reconciliation, post-loop bookkeeping.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Phase B — Per-request reconciliation.&lt;/strong&gt; For each &lt;code&gt;(req_id, n_sched)&lt;/code&gt; in &lt;code&gt;scheduler_output.num_scheduled_tokens&lt;/code&gt;:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;Spec-decode correction.&lt;/strong&gt; If draft tokens were scheduled for this request:&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_draft&lt;/span&gt;    &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;len&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;scheduled_spec_token_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_accepted&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;len&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;generated_token_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;        &lt;span style=&#34;color:#75715e&#34;&gt;# sampler emits accepted + 1 bonus&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_rejected&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_draft&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_accepted&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;&amp;gt;&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;0&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_computed_tokens&lt;/span&gt;     &lt;span style=&#34;color:#f92672&#34;&gt;-=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_rejected&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_output_placeholders&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;&amp;gt;&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;0&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_output_placeholders&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;num_rejected&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;This undoes the over-advancement that &lt;code&gt;_update_after_schedule&lt;/code&gt; did with the (optimistic) scheduled count.&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;Append &amp;amp; stop-check&lt;/strong&gt; via &lt;code&gt;_update_request_with_output&lt;/code&gt;:&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;tok&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;new_token_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;append_output_token_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;tok&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;check_stop&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;max_model_len&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;):&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;stopped&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;True&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#00a8c8&#34;&gt;del&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;new_token_ids&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;num_new&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:]&lt;/span&gt;                &lt;span style=&#34;color:#75715e&#34;&gt;# trim tokens after the stop&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#00a8c8&#34;&gt;break&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;code&gt;check_stop&lt;/code&gt; inspects EOS, &lt;code&gt;max_tokens&lt;/code&gt;, &lt;code&gt;stop_token_ids&lt;/code&gt;, &lt;code&gt;stop_str&lt;/code&gt;, and &lt;code&gt;max_model_len&lt;/code&gt;.&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;On stop&lt;/strong&gt;, &lt;code&gt;_free_request&lt;/code&gt;:&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;delay_free_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;kv_xfer_params&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;_connector_finished&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;encoder_cache_manager&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;free&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_req_ids&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;add&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request_id&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;     &lt;span style=&#34;color:#75715e&#34;&gt;# → next SchedulerOutput.finished_req_ids&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;not&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;delay_free_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;self&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;_free_blocks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;request&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;                    &lt;span style=&#34;color:#75715e&#34;&gt;# kv_cache_manager.free + del self.requests[id]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;code&gt;kv_xfer_params&lt;/code&gt; is threaded back into &lt;code&gt;EngineCoreOutput&lt;/code&gt; for this request so the frontend can pass it to the decode side.&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;Emit &lt;code&gt;EngineCoreOutput&lt;/code&gt;&lt;/strong&gt; for the client: new tokens, logprobs, pooler output, &lt;code&gt;kv_transfer_params&lt;/code&gt;, finish reason, &lt;code&gt;num_cached_tokens&lt;/code&gt;, structured-output events.&lt;/p&gt;
+&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;&lt;strong&gt;Phase C — Post-loop.&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Remove stopped requests from &lt;code&gt;self.running&lt;/code&gt; / &lt;code&gt;self.waiting&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_update_from_kv_xfer_finished(kv_connector_output)&lt;/code&gt; — see §1.6.&lt;/li&gt;
+&lt;li&gt;Drain KV cache events from both the KV cache manager and the connector; publish a &lt;code&gt;KVEventBatch&lt;/code&gt; on &lt;code&gt;self.kv_event_publisher&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;Aggregate finished-request sets per client, attach &lt;code&gt;SchedulerStats&lt;/code&gt; + &lt;code&gt;SpecDecodingStats&lt;/code&gt; + &lt;code&gt;KVConnectorStats&lt;/code&gt;, and return &lt;code&gt;dict[client_index → EngineCoreOutputs]&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3 id=&#34;18-disaggregation-lifecycle-scheduler-view&#34;&gt;1.8. Disaggregation lifecycle (scheduler view)&lt;/h3&gt;
+&lt;p&gt;&lt;strong&gt;Prefill node.&lt;/strong&gt; A waiting request is scheduled with &lt;code&gt;load_kv_async=False&lt;/code&gt; and its connector metadata built. When the prefill finishes, &lt;code&gt;request_finished&lt;/code&gt; returns &lt;code&gt;delay_free_blocks=True&lt;/code&gt;; blocks are kept alive until &lt;code&gt;finished_sending&lt;/code&gt; arrives from the peer via &lt;code&gt;_update_from_kv_xfer_finished&lt;/code&gt;.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Decode node&lt;/strong&gt; (three rounds):&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;Round 1&lt;/strong&gt; — &lt;code&gt;schedule()&lt;/code&gt;: waiting request gets &lt;code&gt;ext_tokens &amp;gt; 0&lt;/code&gt; and &lt;code&gt;load_kv_async=True&lt;/code&gt; from &lt;code&gt;get_num_new_matched_tokens&lt;/code&gt;. &lt;code&gt;allocate_slots&lt;/code&gt; reserves destination blocks; &lt;code&gt;update_state_after_alloc&lt;/code&gt; registers them with the connector; status flips to &lt;code&gt;WAITING_FOR_REMOTE_KVS&lt;/code&gt;. &lt;code&gt;build_connector_meta&lt;/code&gt; packages the pending pull; &lt;code&gt;execute_model&lt;/code&gt; kicks off &lt;code&gt;start_load_kv&lt;/code&gt; on the worker.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Round 2&lt;/strong&gt; — &lt;code&gt;update_from_output&lt;/code&gt;: &lt;code&gt;_update_from_kv_xfer_finished&lt;/code&gt; sees the request id in &lt;code&gt;kv_connector_output.finished_recving&lt;/code&gt; and puts it in &lt;code&gt;self.finished_recving_kv_req_ids&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Round 3&lt;/strong&gt; — &lt;code&gt;schedule()&lt;/code&gt;: Pass 2&amp;rsquo;s &lt;code&gt;_update_waiting_for_remote_kv&lt;/code&gt; finds the request in &lt;code&gt;finished_recving_kv_req_ids&lt;/code&gt;, calls &lt;code&gt;cache_blocks&lt;/code&gt;, sets &lt;code&gt;num_computed_tokens = min(len(blocks) * block_size, num_tokens) - (0 or 1)&lt;/code&gt;, and flips status back to &lt;code&gt;WAITING&lt;/code&gt;. Same step, the &lt;code&gt;else&lt;/code&gt;-branch schedules only the residual tokens beyond the received KV prefix.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;2-connector&#34;&gt;2. Connector&lt;/h2&gt;
+&lt;p&gt;In standard (aggregated) inference, every GPU does both prefill (processing the full prompt) and decode (generating one token at a time). The problem is that these two phases have very different compute profiles: prefill is compute-bound (long sequences), decode is memory-bandwidth-bound (single tokens). Running them together causes head-of-line blocking and GPU underutilization.&lt;/p&gt;
+&lt;p&gt;Disaggregated prefill splits these into separate nodes. A &lt;strong&gt;prefill node&lt;/strong&gt; runs the full forward pass over the prompt, then ships its KV cache to a &lt;strong&gt;decode node&lt;/strong&gt;, which starts autoregressive generation from that already-computed state.&lt;/p&gt;
+&lt;h3 id=&#34;21-connector-interface-kvconnectorbase_v1&#34;&gt;2.1. Connector Interface: &lt;code&gt;KVConnectorBase_V1&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;&lt;code&gt;vllm/distributed/kv_transfer/kv_connector/v1/base.py&lt;/code&gt;&lt;/p&gt;
+&lt;p&gt;The abstract base class. Every connector implements two distinct sides:&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Scheduler side&lt;/strong&gt; (runs in the scheduler process, no tensors, pure planning):&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Method&lt;/th&gt;
+					&lt;th&gt;Purpose&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;get_num_new_matched_tokens(request, computed)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Tell the scheduler how many tokens can be claimed from a remote prefill&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;update_state_after_alloc(request, blocks, n)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Record which blocks were allocated for incoming KV&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;build_connector_meta(scheduler_output)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Package per-step metadata to ship to workers&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;request_finished(request, block_ids)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Optionally defer block freeing until async send completes&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;&lt;strong&gt;Worker side&lt;/strong&gt; (runs in the GPU worker process, operates on tensors):&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Method&lt;/th&gt;
+					&lt;th&gt;Purpose&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;start_load_kv(forward_context)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Begin async KV receives (consumer)&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;wait_for_layer_load(layer_name)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Sync point before using a received layer&amp;rsquo;s KV&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;save_kv_layer(layer_name, kv_cache, attn_metadata)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Async-send a layer&amp;rsquo;s KV (producer)&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;wait_for_save()&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Sync point after all layers are forwarded&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;get_finished(...)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Report which requests finished sending/receiving&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;The scheduler-side / worker-side split mirrors vLLM v1&amp;rsquo;s process boundary: the scheduler manipulates block tables and request queues, while workers touch GPU memory.&lt;/p&gt;
+&lt;h3 id=&#34;22-scheduler-integration&#34;&gt;2.2. Scheduler Integration&lt;/h3&gt;
+&lt;p&gt;&lt;code&gt;vllm/v1/core/sched/scheduler.py&lt;/code&gt;&lt;/p&gt;
+&lt;p&gt;The scheduler instantiates the connector with &lt;code&gt;KVConnectorRole.SCHEDULER&lt;/code&gt; and calls it at three points per scheduling step:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;Token counting&lt;/strong&gt; — &lt;code&gt;get_num_new_matched_tokens()&lt;/code&gt; lets a consumer claim up to &lt;code&gt;len(prompt) - 1&lt;/code&gt; tokens as &amp;ldquo;already computed&amp;rdquo; (coming from the prefill node), avoiding redundant recomputation.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Metadata building&lt;/strong&gt; — after scheduling decisions, &lt;code&gt;build_connector_meta()&lt;/code&gt; packages which requests need sends/receives this step.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Completion&lt;/strong&gt; — &lt;code&gt;request_finished()&lt;/code&gt; lets the connector optionally defer freeing KV blocks until async sends complete.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;The scheduler also processes worker feedback: when &lt;code&gt;finished_recving&lt;/code&gt; reports a request is fully loaded, it transitions that request from &lt;code&gt;WAITING_FOR_REMOTE_KVS&lt;/code&gt; → ready to schedule for decode.&lt;/p&gt;
+&lt;h3 id=&#34;23-worker-integration&#34;&gt;2.3. Worker Integration&lt;/h3&gt;
+&lt;p&gt;&lt;code&gt;vllm/v1/worker/kv_connector_model_runner_mixin.py&lt;/code&gt;
+&lt;code&gt;vllm/attention/utils/kv_transfer_utils.py&lt;/code&gt;&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;KVConnectorModelRunnerMixin&lt;/code&gt; wraps each forward pass:&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;bind_connector_metadata&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;metadata&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;start_load_kv&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;forward_context&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;   &lt;span style=&#34;color:#75715e&#34;&gt;# kick off async recvs&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;try&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#75715e&#34;&gt;# ... model forward pass ...&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;finally&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;wait_for_save&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;()&lt;/span&gt;              &lt;span style=&#34;color:#75715e&#34;&gt;# drain async sends&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;output&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_sending&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;output&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;finished_recving&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;get_finished&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;clear_connector_metadata&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;()&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;Each attention layer is wrapped by &lt;code&gt;maybe_transfer_kv_layer&lt;/code&gt; (a decorator in &lt;code&gt;kv_transfer_utils.py&lt;/code&gt;):&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;wait_for_layer_load&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;layer_name&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;  &lt;span style=&#34;color:#75715e&#34;&gt;# wait for this layer&amp;#39;s KV&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;result&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;attention_forward&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;            &lt;span style=&#34;color:#75715e&#34;&gt;# use received KV or compute fresh&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;connector&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;save_kv_layer&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;layer_name&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;   &lt;span style=&#34;color:#75715e&#34;&gt;# send this layer&amp;#39;s KV&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;This per-layer interleaving is the intended design: KV sending and the model forward pass can overlap in time, hiding transfer latency.&lt;/p&gt;
+&lt;h3 id=&#34;24-async-kv-transfer-lifecycle-decode-node&#34;&gt;2.4. Async KV Transfer Lifecycle (Decode Node)&lt;/h3&gt;
+&lt;p&gt;The actual transfer does &lt;strong&gt;not&lt;/strong&gt; start when &lt;code&gt;request.status = WAITING_FOR_REMOTE_KVS&lt;/code&gt; is set. That only parks the request. The transfer is kicked off on the next &lt;code&gt;execute_model&lt;/code&gt; call.&lt;/p&gt;
+&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;Scheduler step N:
+  get_num_new_matched_tokens()        -&amp;gt; (N tokens, async=True)
+  kv_cache_manager.allocate_blocks()  # reserve destination blocks
+  connector.update_state_after_alloc()# register blocks with connector
+  request.status = WAITING_FOR_REMOTE_KVS  # park the request
+  build_connector_meta()              # serialize pending ops into metadata
+
+execute_model (step N):
+  connector.bind_connector_metadata() # load the metadata
+  connector.start_load_kv()           # &amp;lt;&amp;lt; transfer actually starts here
+  [GPU forward pass for other requests] # overlaps with the transfer
+  connector.get_finished()            # poll: which transfers completed?
+
+Scheduler step N+1 (or later):
+  _update_waiting_for_remote_kv()     # sees request in finished_recving_kv_req_ids
+  kv_cache_manager.cache_blocks()
+  request.num_computed_tokens = N     # now &amp;gt; 0
+  request.status = WAITING            # re-enters scheduling via the else-branch
+&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;The &lt;code&gt;else&lt;/code&gt; branch in &lt;code&gt;scheduler.py:548&lt;/code&gt; is only reached on the second scheduling attempt after &lt;code&gt;num_computed_tokens&lt;/code&gt; has been written by &lt;code&gt;_update_waiting_for_remote_kv&lt;/code&gt;. It skips &lt;code&gt;get_computed_blocks&lt;/code&gt; entirely — the blocks are already allocated and cached — and schedules only the residual tokens beyond the received KV prefix.&lt;/p&gt;
+&lt;h3 id=&#34;25-llmdatadist&#34;&gt;2.5. &lt;code&gt;LLMDataDist&lt;/code&gt;&lt;/h3&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Class&lt;/th&gt;
+					&lt;th&gt;Role&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;PrefillConnectorScheduler&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Scheduler side on prefill node&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;PrefillConnectorWorker&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Worker side on prefill node&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;DecodeConnectorScheduler&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Scheduler side on decode node&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;DecodeConnectorWorker&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Worker side on decode node&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;&lt;strong&gt;Bulk transfer, not per-layer.&lt;/strong&gt; The per-layer interleaving methods — &lt;code&gt;wait_for_layer_load&lt;/code&gt;, &lt;code&gt;save_kv_layer&lt;/code&gt;, and &lt;code&gt;wait_for_save&lt;/code&gt; — are all no-ops in &lt;code&gt;LLMDataDistConnector&lt;/code&gt;. Instead, the entire KV cache is transferred as a single bulk operation inside &lt;code&gt;start_load_kv&lt;/code&gt;. On the decode side, &lt;code&gt;DecodeConnectorWorker.start_load_kv()&lt;/code&gt; submits one &lt;code&gt;ThreadPoolExecutor&lt;/code&gt; job per request; each job calls &lt;code&gt;datadist_manager.pull_kv()&lt;/code&gt;, which issues an RDMA pull over RoCE (via the &lt;code&gt;llm_datadist&lt;/code&gt; C++ library). Because the transfer is not interleaved with the forward pass, the decode GPU idles during the transfer step rather than overlapping work.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Scheduler-side flow (decode node).&lt;/strong&gt; &lt;code&gt;DecodeConnectorScheduler.get_num_new_matched_tokens()&lt;/code&gt; returns &lt;code&gt;(len(prompt) - 1, True)&lt;/code&gt; for any new decode request, telling the scheduler to treat the entire prompt as externally computed and request an async load. After &lt;code&gt;kv_cache_manager.allocate_slots()&lt;/code&gt;, &lt;code&gt;update_state_after_alloc()&lt;/code&gt; records the request in &lt;code&gt;_reqs_need_recv&lt;/code&gt;. &lt;code&gt;build_connector_meta()&lt;/code&gt; then converts that list into a &lt;code&gt;DatadistConnectorMetadata&lt;/code&gt; containing, per request:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;local_block_ids&lt;/code&gt; — where to write the pulled KV on the decode node&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;remote_block_ids&lt;/code&gt; / &lt;code&gt;remote_host&lt;/code&gt; / &lt;code&gt;remote_cluster_id&lt;/code&gt; — where to read from on the prefill node&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;kv_transfer_params&lt;/code&gt; — additional routing info (DP rank, PP partition)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Block lifetime on the prefill node.&lt;/strong&gt; &lt;code&gt;PrefillConnectorScheduler.request_finished()&lt;/code&gt; returns &lt;code&gt;delay_free_blocks=True&lt;/code&gt;, so the scheduler does not immediately release the prefill&amp;rsquo;s KV blocks. Instead, &lt;code&gt;PrefillConnectorWorker&lt;/code&gt; keeps them alive until the decode node confirms receipt via a ZMQ message. The maximum hold time is &lt;code&gt;BLOCK_RELEASE_DELAY = 600 s&lt;/code&gt;.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;End-to-end sequence of &lt;code&gt;LLMDataDist&lt;/code&gt;&lt;/strong&gt;&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;Prefill worker &lt;code&gt;register_kv_caches&lt;/code&gt; → native runtime pins memory + advertises &lt;code&gt;BlocksCacheKey(cluster_id, model_id)&lt;/code&gt;; listener already up from init.&lt;/li&gt;
+&lt;li&gt;Request finishes prefill → scheduler returns &lt;code&gt;kv_transfer_params&lt;/code&gt; (block ids + cluster id + host:port) to decode via the vLLM control plane.&lt;/li&gt;
+&lt;li&gt;Decode &lt;code&gt;update_state_after_alloc&lt;/code&gt; stores it; &lt;code&gt;build_connector_metadata&lt;/code&gt; hands it to decode worker.&lt;/li&gt;
+&lt;li&gt;Decode worker &lt;code&gt;_read_blocks&lt;/code&gt; → &lt;code&gt;datadist_manager.pull_kv&lt;/code&gt; → (link on demand via register_link if needed) → &lt;code&gt;cache_manager.pull_blocks(...)&lt;/code&gt; — &lt;strong&gt;RDMA READ happens here, entirely native.&lt;/strong&gt;&lt;/li&gt;
+&lt;li&gt;Decode ZMQ-pushes the remote_request_id back to prefill&amp;rsquo;s &lt;code&gt;get_pulled_kv_req_list&lt;/code&gt; (line 495-511).&lt;/li&gt;
+&lt;li&gt;Prefill&amp;rsquo;s &lt;code&gt;get_finished&lt;/code&gt; matches it against &lt;code&gt;requests_finish_time&lt;/code&gt; and reports the send as done, freeing blocks.&lt;/li&gt;
+&lt;/ol&gt;
+- http://localhost:1313/llm/scheduler/ - </description>
+        </item>
+    
+    
+    
+        <item>
+        <title>KV Cache and Model Runner in vLLM</title>
+        <link>http://localhost:1313/llm/kv_cache/</link>
+        <pubDate>Tue, 02 Jun 2026 16:46:47 +0800</pubDate>
+        
+        <guid>http://localhost:1313/llm/kv_cache/</guid>
+        <description>Zhixuan&#39;s Blog http://localhost:1313/llm/kv_cache/ -&lt;h2 id=&#34;1-initialization-of-kv-caches&#34;&gt;1. Initialization of KV Caches&lt;/h2&gt;
+&lt;p&gt;&lt;code&gt;EngineCore._initialize_kv_caches&lt;/code&gt;&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;Retrieve the &lt;code&gt;kv_cache_specs&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;Generate the configuration via &lt;code&gt;get_kv_cache_configs&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;Call &lt;code&gt;initialize_from_config&lt;/code&gt;, which calls &lt;code&gt;GPUModelRunner.initialize_kv_cache&lt;/code&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;&lt;code&gt;GPUModelRunner.get_kv_cache_spec&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Enumerates all attention layers.&lt;/li&gt;
+&lt;li&gt;For each layer, calls &lt;code&gt;Attention.get_kv_cache_spec&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;Returns a &lt;code&gt;Dict[layer_name: str, AttentionSpec]&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;code&gt;get_kv_cache_configs&lt;/code&gt; (from &lt;code&gt;kv_cache_utils.py&lt;/code&gt;) groups specs and produces a unified configuration.&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;code&gt;get_kv_cache_groups&lt;/code&gt; → &lt;code&gt;_get_kv_cache_groups_uniform_spec&lt;/code&gt; / &lt;code&gt;uniform_page_size&lt;/code&gt;&lt;br&gt;
+Returns &lt;code&gt;list[KVCacheGroupSpec(layer_names, KVCacheSpec)]&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;get_kv_cache_config_from_groups&lt;/code&gt;&lt;br&gt;
+Returns a &lt;code&gt;KVCacheConfig&lt;/code&gt; containing:
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;num_blocks&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;kv_cache_tensors: list[KVCacheTensor(size, shared_by: list[str])]&lt;/code&gt; – length equals max group size.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;kv_cache_groups: list[KVCacheGroupSpec]&lt;/code&gt;&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;Notes:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;MambaSpec&lt;/code&gt; cannot merge with &lt;code&gt;FullAttentionSpec&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;unify_kv_cache_spec_page_size&lt;/code&gt; adjusts block sizes for some specs; for already‑padded Qwen3‑Next Mamba, no operation is performed.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;code&gt;GPUModelRunner.initialize_kv_cache&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;initialize_attn_backend&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;initialize_metadata_builders&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;initialize_kv_cache_tensors&lt;/code&gt;:
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;_allocate_kv_cache_tensors(kv_cache_config)&lt;/code&gt; - Returns raw tensors per group: &lt;code&gt;dict[layer_name: str, torch.Tensor]&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_reshape_kv_cache_tensors(kv_cache_config, kv_cache_raw_tensors, kernel_block_size)&lt;/code&gt;,&lt;br&gt;
+where &lt;code&gt;kernel_block_size&lt;/code&gt; is the block size per group. Returns a sliced dictionary &lt;code&gt;dict[layer_name: str, tuple[torch.Tensor]]&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;bind_kv_cache&lt;/code&gt;
+&lt;ol&gt;
+&lt;li&gt;Sets &lt;code&gt;self.kv_caches&lt;/code&gt; to a list of tuples (sorted by layer index).&lt;/li&gt;
+&lt;li&gt;Configures the KV caches of &lt;code&gt;forward_context[layer_name]&lt;/code&gt; (e.g., for &lt;code&gt;Qwen3NextGatedDeltaNet&lt;/code&gt;).&lt;/li&gt;
+&lt;/ol&gt;
+&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h2 id=&#34;2-gpumodelrunner&#34;&gt;2. GPUModelRunner&lt;/h2&gt;
+&lt;p&gt;&lt;code&gt;execute_model(self, scheduler_output, ...)&lt;/code&gt;:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;code&gt;_update_states(self, scheduler_output)&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Calls &lt;code&gt;InputBatch.add_request(self, request: CachedRequestState)&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;Old &lt;code&gt;self._get_valid_sampled_token_count()&lt;/code&gt; synchronization point - ❌ no longer here&lt;/li&gt;
+&lt;li&gt;Returns a deferred correction closure.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;code&gt;_prepare_inputs&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Computes the fields for Common Attention Metadata&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;update_num_computed_tokens_for_batch_change&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;self.input_batch.block_table.compute_slot_mapping(req_indices, positions_np)&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_prepare_input_ids()&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_calc_spec_decode_metadata()&lt;/code&gt; handles the speculative tokens in &lt;code&gt;scheduler_output.scheduled_spec_decode_tokens&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;code&gt;_determine_batch_execution_and_padding&lt;/code&gt;&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;code&gt;_build_attention_metadata&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Prepares attention metadata for each KV cache group; layers in the same group share metadata.&lt;/li&gt;
+&lt;li&gt;Block tables and slot mappings are already prepared in &lt;code&gt;input_batch&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;Builds &lt;code&gt;CommonAttentionMetadata&lt;/code&gt;, &lt;code&gt;spec_decode_common_attn_metadata: GDNAttentionMetadata&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;Other methods: &lt;code&gt;preprocess&lt;/code&gt;, &lt;code&gt;model_forward&lt;/code&gt;.&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;Execute the deferred correction closure &lt;code&gt;deferred_state_corrections_fn&lt;/code&gt;.&lt;/p&gt;
+&lt;/li&gt;
+&lt;/ol&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;_get_valid_sampled_token_count()&lt;/code&gt;&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;code&gt;sample_tokens()&lt;/code&gt;:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;code&gt;_sample()&lt;/code&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;rejection_sampler&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_update_states_after_model_execute&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_copy_valid_sampled_token_count()&lt;/code&gt;: trigger copying&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_propose_draft_token_ids()&lt;/code&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;drafter.prepare_next_token_ids_padded()&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;drafter.prepare_inputs_padded()&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;drafter.propose()&lt;/code&gt; - run the MTP layers&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;&lt;code&gt;BlockTable&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;block_size&lt;/code&gt;, &lt;code&gt;kernel_block_size&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;block_table: (max_num_reqs, max_num_blocks_per_req)&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;slot_mapping: (max_num_batched_tokens, )&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;add_row(block_ids: list[int], row_idx: int)&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;compute_slot_mapping(req_indices, positions)&lt;/code&gt;&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;code&gt;MultiGroupBlockTable&lt;/code&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;block_tables: list[BlockTable]&lt;/code&gt; – one per group.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;add_row(block_ids: tuple[list[int], ...], row_idx)&lt;/code&gt; – routes to each group’s &lt;code&gt;BlockTable.add_row&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;code&gt;SchedulerOutput&lt;/code&gt; (&lt;code&gt;v1/core/shed/output.py&lt;/code&gt;)&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;scheduled_new_reqs: list[NewRequestData]&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;scheduled_cached_reqs: CachedRequestData&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;num_scheduled_tokens: dict[str, int]&lt;/code&gt;&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h2 id=&#34;3-zero-bubble-async-scheduling&#34;&gt;3. Zero-bubble async scheduling&lt;/h2&gt;
+&lt;p&gt;Here&amp;rsquo;s a walkthrough of PR #32951 based on the diff, description, and the predecessor PR #29957.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;What the PR does&lt;/strong&gt;&lt;/p&gt;
+&lt;p&gt;Before this PR, async scheduling + speculative decoding still had a synchronization bubble. Concretely, at the top of each step&amp;rsquo;s _update_states, the CPU had to wait for the
+GPU to hand back &lt;code&gt;valid_sampled_token_count&lt;/code&gt; from the previous step&amp;rsquo;s rejection sampler in order to know how many of the drafted tokens the target model actually accepted. Only
+then could it compute correct &lt;code&gt;num_computed_tokens&lt;/code&gt;, &lt;code&gt;seq_lens&lt;/code&gt;, positions, and slot mapping for the next step. The CPU-side prep therefore only overlapped with the draft
+forward, not with the target forward — leaving a bubble on the GPU.&lt;/p&gt;
+&lt;p&gt;This PR refactors things so the CPU side &lt;strong&gt;optimistically assumes every draft token was accepted&lt;/strong&gt; and lays out the next batch immediately, without waiting on any GPU→CPU copy.
+The mistake, if any, is later corrected — on the GPU inside &lt;code&gt;_prepare_inputs&lt;/code&gt;, and on the CPU only after the target forward has already been launched.&lt;/p&gt;
+&lt;p&gt;It is a refactor of #29957 by @izhuhaoran, adopting the model-runner-V2 &lt;code&gt;compute_slot_mappings_kernel&lt;/code&gt; (plus @yewentao256&amp;rsquo;s changes from #34179) into V1.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;How it achieves zero bubble&lt;/strong&gt;&lt;/p&gt;
+&lt;p&gt;Three main mechanisms:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;Optimistic CPU prep&lt;/strong&gt; (removes the wait). In vllm/v1/worker/gpu_model_runner.py, &lt;code&gt;_update_states&lt;/code&gt; no longer calls &lt;code&gt;self._get_valid_sampled_token_count()&lt;/code&gt; inline. Instead, for each request that had drafts, it assumes &lt;code&gt;num_accepted = req_state.prev_num_draft_len&lt;/code&gt; (all accepted), extends output_token_ids with -1 placeholders accordingly, and stashes the request in a &lt;code&gt;deferred_spec_decode_corrections&lt;/code&gt; list. It returns a &lt;code&gt;correct_spec_decode_token_counts()&lt;/code&gt; closure to be called later.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;&lt;code&gt;_prepare_inputs&lt;/code&gt; then builds an &lt;code&gt;optimistic_seq_lens_cpu = num_computed_tokens_cpu + num_scheduled_tokens&lt;/code&gt; under that optimistic assumption, and uses it for everything CPU-visible (max_seq_len, discard_request_mask, MRoPE, DCP local seq lens, pooling cursor).&lt;/p&gt;
+&lt;ol start=&#34;2&#34;&gt;
+&lt;li&gt;&lt;strong&gt;GPU-side correction&lt;/strong&gt; (fixes the optimism before the kernel sees it). The new &lt;code&gt;update_num_computed_tokens_for_batch_change&lt;/code&gt; triton/torch.compiled op in vllm/v1/spec_decode/utils.py runs in _prepare_inputs. It takes the previous step&amp;rsquo;s &lt;code&gt;valid_sampled_token_count_gpu&lt;/code&gt; (which is still valid on the GPU without ever being copied to the CPU), the &lt;code&gt;prev_positions&lt;/code&gt; map (current-batch idx → previous-batch idx), and the CPU&amp;rsquo;s (optimistic) &lt;code&gt;num_computed_tokens&lt;/code&gt;, and writes a corrected &lt;code&gt;num_computed_tokens&lt;/code&gt; GPU tensor:&lt;/li&gt;
+&lt;/ol&gt;
+&lt;ul&gt;
+&lt;li&gt;Requests that had drafts last step: &lt;code&gt;corrected = prev_num_computed_tokens_gpu + valid_count_gpu&lt;/code&gt;&lt;/li&gt;
+&lt;li&gt;New requests / non-draft rows: use the CPU value directly&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;The GPU is now the &lt;strong&gt;source of truth&lt;/strong&gt; for &lt;code&gt;num_computed_tokens&lt;/code&gt;, &lt;code&gt;seq_lens&lt;/code&gt;, and &lt;code&gt;positions&lt;/code&gt;. That&amp;rsquo;s why &lt;code&gt;seq_lens&lt;/code&gt;, &lt;code&gt;positions&lt;/code&gt;, and &lt;code&gt;num_computed_tokens&lt;/code&gt; become plain GPU tensors (not &lt;code&gt;CpuGpuBuffers&lt;/code&gt;), and the &lt;code&gt;CommonAttentionMetadata&lt;/code&gt; is passed &lt;code&gt;_seq_lens_cpu=None&lt;/code&gt;, &lt;code&gt;_num_computed_tokens_cpu=None when use_async_spec_decode&lt;/code&gt; is on.&lt;/p&gt;
+&lt;ol start=&#34;3&#34;&gt;
+&lt;li&gt;&lt;strong&gt;Deferred CPU correction&lt;/strong&gt; (fixes the CPU bookkeeping after launch). After &lt;code&gt;execute_model&lt;/code&gt; has finished issuing all the target-model kernels, it finally calls &lt;code&gt;deferred_state_corrections_fn()&lt;/code&gt;. That closure syncs on &lt;code&gt;_get_valid_sampled_token_count()&lt;/code&gt; and rolls back &lt;code&gt;req_state.num_computed_tokens&lt;/code&gt;, &lt;code&gt;input_batch.num_computed_tokens_cpu&lt;/code&gt;, and &lt;code&gt;num_tokens_no_spec&lt;/code&gt; by &lt;code&gt;(optimistic - actual)&lt;/code&gt;. Because the kernels are already queued, the CPU stall no longer blocks the GPU — the next step can be fully prepared before it
+fires.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;Two supporting changes keep everything consistent:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;Slot mapping moved to the GPU&lt;/strong&gt;. &lt;code&gt;block_table.compute_slot_mapping&lt;/code&gt; was a numpy computation from req_indices/positions on the CPU. Now it&amp;rsquo;s the &lt;code&gt;_compute_slot_mapping_kernel&lt;/code&gt;
+triton kernel driven by query_start_loc and the (corrected) GPU positions. &lt;code&gt;commit_slot_mapping&lt;/code&gt; (the H2D copy of the slot mapping) is deleted — the slot mapping is written directly on device. This is required because &lt;code&gt;positions&lt;/code&gt; are only correct on the GPU now.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;update_async_output_token_ids&lt;/code&gt; is patched to allow the placeholder list to shrink, since optimistic placeholders may exceed the eventual acceptance count.&lt;/li&gt;
+&lt;li&gt;Cascade attention is force-disabled when async + spec are both on (compatibility hole).&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;What changes vs your v0.14 mental model&lt;/strong&gt;&lt;/p&gt;
+&lt;p&gt;The pre-PR flow on main (which is close to what you know from v0.14, in structure) was:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;code&gt;_update_states&lt;/code&gt; calls &lt;code&gt;_get_valid_sampled_token_count&lt;/code&gt;() → CPU waits on GPU copy of the previous step&amp;rsquo;s acceptance mask.&lt;/li&gt;
+&lt;li&gt;Using the true acceptance counts, it decrements &lt;code&gt;num_computed_tokens&lt;/code&gt; and appends the right number of -1 placeholders.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_prepare_inputs&lt;/code&gt; computes &lt;code&gt;positions&lt;/code&gt; and &lt;code&gt;slot_mapping&lt;/code&gt; on the CPU with numpy (np.repeat, np.add, block_table.compute_slot_mapping iterating a numpy req_indices) using the
+correct &lt;code&gt;num_computed_tokens_cpu&lt;/code&gt;, then H2D-copies them.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;seq_lens.np&lt;/code&gt; is built on CPU, then H2D-copied.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;num_accepted_tokens&lt;/code&gt; is populated in _build_attention_metadata under if use_spec_decode:, gated by &lt;code&gt;num_accepted_tokens_event&lt;/code&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;After this PR:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;code&gt;_update_states&lt;/code&gt; never waits. It writes optimistic placeholders, records a deferred-correction closure, and populates &lt;code&gt;prev_num_draft_tokens&lt;/code&gt; for later GPU use.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_prepare_inputs&lt;/code&gt; builds optimistic_seq_lens_cpu (may be wrong by the reject count), then runs &lt;code&gt;update_num_computed_tokens_for_batch_change&lt;/code&gt; on the GPU to make &lt;code&gt;num_computed_tokens&lt;/code&gt;/&lt;code&gt;num_accepted_tokens&lt;/code&gt; correct on the device without a sync. &lt;code&gt;positions&lt;/code&gt; and &lt;code&gt;seq_lens&lt;/code&gt; are computed on the GPU via &lt;code&gt;num_computed_tokens[req_indices] + query_pos&lt;/code&gt;. &lt;code&gt;slot_mapping&lt;/code&gt; is written by _&lt;code&gt;compute_slot_mapping_kernel&lt;/code&gt; (triton) directly on the GPU.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;CommonAttentionMetadata&lt;/code&gt; passes &lt;code&gt;_seq_lens_cpu=None&lt;/code&gt;, &lt;code&gt;_num_computed_tokens_cpu=None&lt;/code&gt; for async spec — the attention backends must read GPU tensors. New request-added dtype
+changes: &lt;code&gt;num_accepted_tokens&lt;/code&gt; is int32 (was int64).&lt;/li&gt;
+&lt;li&gt;The old CPU seq_lens/positions/compute_slot_mapping paths are still used for the non-async-spec case (backward compat), toggled by &lt;code&gt;self.use_async_spec_decode&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;After the target-model forward is dispatched at the end of &lt;code&gt;execute_model&lt;/code&gt;, the deferred correction runs to reconcile CPU bookkeeping — a stall that now overlaps nothing
+critical because the GPU is already busy on the next batch.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;One caveat worth noting: hybrid (mamba) models still take a &lt;code&gt;.cpu()&lt;/code&gt; sync in &lt;code&gt;update_states_after_model_execute&lt;/code&gt; (see the TODO in the diff), so full asynchrony there is not yet achieved. And with &lt;code&gt;mamba_cache_mode == &amp;quot;align&amp;quot;&lt;/code&gt;, the deferred CPU correction is forced to run before preprocess_mamba (which reads &lt;code&gt;req_state.num_computed_tokens&lt;/code&gt;), then
+num_accepted_tokens is resynced to GPU.&lt;/p&gt;
+- http://localhost:1313/llm/kv_cache/ - </description>
+        </item>
+    
+    
+  </channel>
+</rss> 

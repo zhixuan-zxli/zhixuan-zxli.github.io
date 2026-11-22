@@ -6,9 +6,331 @@
     <description>Recent content in 至轩的博客 on Zhixuan&#39;s Blog</description>
     <generator>Hugo -- gohugo.io</generator>
     <language>zh</language>
-    <lastBuildDate>Thu, 29 Oct 2026 00:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sun, 22 Nov 2026 00:00:00 +0000</lastBuildDate>
     
         <atom:link href="https://zhixuan-zxli.github.io/index.xml" rel="self" type="application/rss+xml" />
+    
+    
+    
+        <item>
+        <title>Chunk KDA Kernels</title>
+        <link>https://zhixuan-zxli.github.io/llm/kda_chunk_fwd_kernels/</link>
+        <pubDate>Sun, 09 Aug 2026 00:00:00 +0000</pubDate>
+        
+        <guid>https://zhixuan-zxli.github.io/llm/kda_chunk_fwd_kernels/</guid>
+        <description>Zhixuan&#39;s Blog https://zhixuan-zxli.github.io/llm/kda_chunk_fwd_kernels/ -&lt;h1 id=&#34;chunk_kda_fwd-kernel-walkthrough&#34;&gt;&lt;code&gt;chunk_kda_fwd&lt;/code&gt; Kernel Walkthrough&lt;/h1&gt;
+&lt;p&gt;A kernel-by-kernel analysis of &lt;code&gt;chunk_kda_fwd&lt;/code&gt; (&lt;code&gt;fla/ops/kda/chunk_fwd.py:20&lt;/code&gt;), focused on the KDA path and context parallelism (CP). For each Triton kernel: a reference torch implementation, input/output shapes, and the grid layout.&lt;/p&gt;
+&lt;h2 id=&#34;notation-and-global-shapes&#34;&gt;Notation and global shapes&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;$q, k \in \mathbb{R}^{B \times T \times H \times K}$ — queries/keys, $H$ q/k heads, head dim $K$&lt;/li&gt;
+&lt;li&gt;$v \in \mathbb{R}^{B \times T \times H_V \times V}$ — values, $H_V = H \cdot G$ value heads (GQA group size $G$), value dim $V$&lt;/li&gt;
+&lt;li&gt;$g \in \mathbb{R}^{B \times T \times H_V \times K}$ — per-channel log-decay gate (per value head)&lt;/li&gt;
+&lt;li&gt;$\beta \in \mathbb{R}^{B \times T \times H_V}$ — delta-rule write strength&lt;/li&gt;
+&lt;li&gt;$\text{BT} = \text{chunk\_size}$ (default 64), $\text{BC} = 16$ (sub-chunk), $\text{NC} = \text{BT}/\text{BC}$ (4 when BT=64)&lt;/li&gt;
+&lt;li&gt;$\text{RCP\_LN2} = 1/\ln 2$ — scaling that turns $\exp(\cdot)$ into $\exp_2(\cdot)$ for kernel speed&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;The KDA recurrence being chunked is (per value head, dropping batch):&lt;/p&gt;
+$$
+S_t = \exp(g_t) \odot S_{t-1} + \beta_t \, k_t \otimes \bigl(v_t - k_t^\top S_{t-1}\bigr), \qquad o_t = q_t^\top S_t
+$$&lt;p&gt;where $\odot$ is element-wise (channel-wise) gate, $\otimes$ is the outer product $k \otimes v = k v^\top \in \mathbb{R}^{K \times V}$.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;1-gate-preparation--one-of-two-paths&#34;&gt;1. Gate preparation — one of two paths&lt;/h2&gt;
+&lt;h3 id=&#34;1a-use_gate_in_kerneltrue--kda_gate_chunk_cumsum_vector_kernel&#34;&gt;1a. &lt;code&gt;use_gate_in_kernel=True&lt;/code&gt; → &lt;code&gt;kda_gate_chunk_cumsum_vector_kernel&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/kda/gate.py:375&lt;/code&gt;. Fuses activation + bias + chunk-local cumsum.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt;&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# g_raw: [B, T, H, K], A_log: [H], dt_bias: [H*K] or None&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_raw&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;dt_bias&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;view&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;H&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;if&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;dt_bias&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;is&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;not&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;None&lt;/span&gt; &lt;span style=&#34;color:#00a8c8&#34;&gt;else&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_raw&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;A_log&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;()&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;view&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;H&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;F&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;softplus&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;        &lt;span style=&#34;color:#75715e&#34;&gt;# [B, T, H, K], in log2 space&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;RCP_LN2&lt;/span&gt;                                    &lt;span style=&#34;color:#75715e&#34;&gt;# convert to log2 base&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# chunk-local cumsum along T with chunk_size=BT&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;view&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;B&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;NT&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;BT&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;H&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;cumsum&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;dim&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;2&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;view&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;B&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;H&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt;&lt;/p&gt;
+$$
+g_{t,k} \leftarrow \frac{1}{\ln 2} \sum_{\tau = \lfloor t/\text{BT}\rfloor \cdot \text{BT}}^{t} -\exp(A_{\text{log}}) \cdot \text{softplus}(g_{\tau,k} + b_k)
+$$&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt; — in: $g[B,T,H,K],\; A_{\text{log}}[H],\; dt\_bias[H*K]?$; out: $g[B,T,H,K]$ (fp32).&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(cdiv(K, BS), NT, B*H)&lt;/code&gt; — &lt;code&gt;i_s&lt;/code&gt; tiles the $K$ dim, &lt;code&gt;i_t&lt;/code&gt; is the chunk, &lt;code&gt;i_bh&lt;/code&gt; is batch×head. Each program computes a $[\text{BT}, \text{BS}]$ tile, applies bias and $-\exp(A_{\text{log}}) \cdot \text{softplus}(\cdot)$, then &lt;code&gt;tl.cumsum&lt;/code&gt; along the BT axis.&lt;/p&gt;
+&lt;h3 id=&#34;1b-use_gate_in_kernelfalse-default--chunk_local_cumsum_vector_kernel&#34;&gt;1b. &lt;code&gt;use_gate_in_kernel=False&lt;/code&gt; (default) → &lt;code&gt;chunk_local_cumsum_vector_kernel&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/utils/cumsum.py:90&lt;/code&gt;. Skips activation — assumes &lt;code&gt;g&lt;/code&gt; is already the log-decay; just rescales by $\text{RCP\_LN2}$ and chunk-cumsums.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt;&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;RCP_LN2&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;view&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;B&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;NT&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;BT&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;H&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;cumsum&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;dim&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;2&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;view&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;B&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;H&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt;&lt;/p&gt;
+$$
+g_{t,k} \leftarrow \frac{1}{\ln 2} \sum_{\tau = \lfloor t/\text{BT}\rfloor \cdot \text{BT}}^{t} g_{\tau,k}
+$$&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt; — in/out: $[B, T, H, K]$ (here $H$ is $H_V$ because $g$ has value-head dim).&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(cdiv(S, BS), NT, B*H)&lt;/code&gt; with $S = K$. Same tiling as 1a but no activation, just &lt;code&gt;tl.cumsum&lt;/code&gt; and scale.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;2-intra-chunk-chunk_kda_fwd_intra-flaopskdachunk_intrapy818&#34;&gt;2. Intra-chunk: &lt;code&gt;chunk_kda_fwd_intra&lt;/code&gt; (&lt;code&gt;fla/ops/kda/chunk_intra.py:818&lt;/code&gt;)&lt;/h2&gt;
+&lt;p&gt;Returns $w, u, q_g, k_g, A_{qk}, A_{kk}$. Internally calls three Triton kernels.&lt;/p&gt;
+&lt;h3 id=&#34;2a-diagonal-sub-blocks--chunk_kda_fwd_kernel_intra_token_parallel-default-or-chunk_kda_fwd_kernel_intra_sub_chunk-safe_gate&#34;&gt;2a. Diagonal sub-blocks — &lt;code&gt;chunk_kda_fwd_kernel_intra_token_parallel&lt;/code&gt; (default) or &lt;code&gt;chunk_kda_fwd_kernel_intra_sub_chunk&lt;/code&gt; (safe_gate)&lt;/h3&gt;
+&lt;p&gt;These compute the diagonal $\text{BC} \times \text{BC}$ blocks of the intra-chunk attention matrices:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;$A_{qk}[i, j] = \text{scale} \cdot (q_i \odot \exp(g_i - g_j)) \cdot k_j$ for $j \le i$ (lower-triangular), diagonal sub-chunks only&lt;/li&gt;
+&lt;li&gt;$A_{kk}[i, j] = \beta_i \cdot (k_i \odot \exp(g_i - g_j)) \cdot k_j$ for $j &lt; i$ (strictly lower, since diagonal is consumed by the solve)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;The $A_{kk}$ diagonal blocks are stored separately in &lt;code&gt;Akkd&lt;/code&gt; (fp32) for precision during the triangular solve.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt; (matches the loop in &lt;code&gt;naive_chunk_kda&lt;/code&gt;, &lt;code&gt;fla/ops/kda/naive.py:127-136&lt;/code&gt;)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# A_qq: [B, HV, NT, BT, BT] (only diagonal BC-blocks filled)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# A_kk: [B, HV, NT, BT, BC] (only the strictly-lower part of the diagonal BC-block, fp32)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;range&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BT&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;):&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;k_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;:]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;g_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;:]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;Aqk_diag&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;q&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;))&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;sum&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_i&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt;   &lt;span style=&#34;color:#75715e&#34;&gt;# only j in same sub-chunk&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;Akk_diag&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;k&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;))&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;sum&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_i&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;beta&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;...&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;Akk_diag&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;Akk_diag&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;masked_fill&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;mask_upper_or_diag&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#ae81ff&#34;&gt;0&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt; (for tokens $i, j$ in the same sub-chunk)&lt;/p&gt;
+$$
+A_{qk}[i, j] = \begin{cases} \text{scale} \cdot \sum_d q_{i,d} \, k_{j,d} \, \exp_2(g_{i,d} - g_{j,d}) &amp; j \le i \\ 0 &amp; \text{otherwise} \end{cases}
+$$$$
+A_{kk}[i, j] = \begin{cases} \beta_i \cdot \sum_d k_{i,d} \, k_{j,d} \, \exp_2(g_{i,d} - g_{j,d}) &amp; j &lt; i \\ 0 &amp; \text{otherwise} \end{cases}
+$$&lt;p&gt;The kernel then computes the diagonal inverse $(I + \text{tril}(A_{kk}^{\text{diag}}))^{-1}$ via forward substitution in registers.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $q, k, g_k[B, T, H/H_V, K]$, $\beta[B, T, H_V]$, $\text{scale}$&lt;/li&gt;
+&lt;li&gt;out: $A_{qk}[B, T, H_V, \text{BT}]$ (lower-triangular row of the chunk matrix, q.dtype), $A_{kkd}[B, T, H_V, \text{BC}]$ (fp32)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid for &lt;code&gt;chunk_kda_fwd_kernel_intra_token_parallel&lt;/code&gt;&lt;/strong&gt; (&lt;code&gt;fla/ops/kda/chunk_intra_token_parallel.py:33&lt;/code&gt;): &lt;code&gt;(B*T, cdiv(HV, BH))&lt;/code&gt; — one program per (token, head-group). Each program loads $q_t, k_t, \beta_t$ and loops over $j$ from sub-chunk start to $i_t$, doing one token row of $A_{qk}$/$A_{kk}$. This &amp;ldquo;token-parallel&amp;rdquo; layout avoids wasted compute on padded tokens in varlen.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Grid for &lt;code&gt;chunk_kda_fwd_kernel_intra_sub_chunk&lt;/code&gt;&lt;/strong&gt; (&lt;code&gt;fla/ops/kda/chunk_intra.py:683&lt;/code&gt;): &lt;code&gt;(NT, NC, B*HV)&lt;/code&gt; — one program per (chunk, sub-chunk, batch×value-head). Loads a $[\text{BC}, \text{BK}]$ tile of $q, k, g$, computes $b_{A_{qk}} = (q \odot g_q) \cdot (k \odot g_k)^\top \cdot \text{scale}$, $b_{A_{kk}} = (k \odot g_q) \cdot (k \odot g_k)^\top \cdot \beta$, masks to lower-triangular, writes to $A_{qk}$/$A_{kkd}$, then runs an in-register forward-substitution to invert $(I + \text{tril}(A_{kk}))$ for this BC-block. Uses &lt;code&gt;gather&lt;/code&gt; for the reference gate row when hardware supports it (numerical stability).&lt;/p&gt;
+&lt;h3 id=&#34;2b-off-diagonal-blocks--merged-inverse--chunk_kda_fwd_kernel_inter_solve_fused&#34;&gt;2b. Off-diagonal blocks + merged inverse — &lt;code&gt;chunk_kda_fwd_kernel_inter_solve_fused&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/kda/chunk_intra.py:43&lt;/code&gt;. Computes the off-diagonal $A_{qk}$ and $A_{kk}$ sub-blocks (within a chunk, across the $\text{NC}=4$ sub-chunks), then assembles the merged inverse $(I + \text{tril}(A_{kk}^{\text{chunk}}))^{-1}$ block-by-block using the already-inverted diagonal blocks loaded from &lt;code&gt;Akkd&lt;/code&gt;.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt; (continuing &lt;code&gt;naive_chunk_kda&lt;/code&gt;)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# Off-diagonal sub-blocks (i_s &amp;gt; j_s)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i_s&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;range&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;NC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;):&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;j_s&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;range&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;i_s&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;):&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;Aqk_chunk&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[:,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;i_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;j_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;j_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;            &lt;span style=&#34;color:#111&#34;&gt;q_blk_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_j&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;))&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_blk_j&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;scale&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;Akk_chunk&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[:,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;i_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;j_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;j_s&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;1&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;BC&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;            &lt;span style=&#34;color:#111&#34;&gt;k_blk_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_j&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;))&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_blk_j&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;beta_i&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        &lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# Forward-substitution inverse of (I + tril(Akk_chunk)) — block-triangular inverse formula&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;Akk_inv&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;block_tril_inverse&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;Akk_chunk&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;Akkd_inv&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;  &lt;span style=&#34;color:#75715e&#34;&gt;# see lines 269-351&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt; (block-triangular inverse for $\text{NC}=4$ sub-chunks, denoting $A_{kk}^{ij}$ the $(i, j)$ sub-block):&lt;/p&gt;
+$$
+\begin{aligned}
+A_{kk}^{-1,00} &amp;= (I + A_{kk}^{00})^{-1} \quad \text{(from Akkd)} \\
+A_{kk}^{-1,11} &amp;= (I + A_{kk}^{11})^{-1} \quad \text{(from Akkd)} \\
+A_{kk}^{-1,10} &amp;= -A_{kk}^{-1,11} \, A_{kk}^{10} \, A_{kk}^{-1,00} \\
+A_{kk}^{-1,21} &amp;= -A_{kk}^{-1,22} \, A_{kk}^{21} \, A_{kk}^{-1,11} \\
+A_{kk}^{-1,20} &amp;= -A_{kk}^{-1,22} \bigl( A_{kk}^{20} A_{kk}^{-1,00} + A_{kk}^{21} A_{kk}^{-1,10} \bigr) \\
+A_{kk}^{-1,30} &amp;= -A_{kk}^{-1,33} \bigl( A_{kk}^{30} A_{kk}^{-1,00} + A_{kk}^{31} A_{kk}^{-1,10} + A_{kk}^{32} A_{kk}^{-1,20} \bigr) \\
+&amp;\;\;\vdots
+\end{aligned}
+$$&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $q, k, g_k, \beta$, $A_{kkd}[B, T, H_V, \text{BC}]$ (fp32, diagonal inverses from 2a)&lt;/li&gt;
+&lt;li&gt;out: $A_{qk}[B, T, H_V, \text{BT}]$ (now full chunk matrix, q.dtype), $A_{kk}[B, T, H_V, \text{BT}]$ (full inverse, q.dtype)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(NT, B*HV)&lt;/code&gt; — one program per (chunk, batch×value-head). Each program:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;Loops $i_k$ over $K$-tiles, accumulates the 6 (NC=4 → 6) off-diagonal $\text{BC} \times \text{BC}$ blocks of $A_{qk}$ and $A_{kk}$ in registers.&lt;/li&gt;
+&lt;li&gt;Stores off-diag $A_{qk}$ blocks to global, multiplies off-diag $A_{kk}$ blocks by $\beta$.&lt;/li&gt;
+&lt;li&gt;Loads the 4 diagonal $A_{kk}^{-1}$ blocks from $A_{kkd}$ (fp32).&lt;/li&gt;
+&lt;li&gt;Combines them with the merged inverse formula above using tf32 precision (lines 315-351).&lt;/li&gt;
+&lt;li&gt;Stores the full $A_{kk}$ inverse to global.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;h3 id=&#34;2c-wy-representation--recompute_w_u_fwd_kda_kernel&#34;&gt;2c. WY representation — &lt;code&gt;recompute_w_u_fwd_kda_kernel&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/kda/wy_fast.py:34&lt;/code&gt;. Builds the WY factorization needed for the inter-chunk recurrence:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;$u = A \cdot v$ where $A = (I + \text{tril}(A_{kk}))^{-1}$ (computed above)&lt;/li&gt;
+&lt;li&gt;$w = A \cdot (\beta \odot k \odot \exp(g))$ (gated, beta-scaled keys)&lt;/li&gt;
+&lt;li&gt;$k_g = k \odot \exp(g_{\text{last}} - g)$ (key aligned to chunk-end for the state update)&lt;/li&gt;
+&lt;li&gt;$q_g = q \odot \exp(g)$ (optional, only if &lt;code&gt;disable_recompute=True&lt;/code&gt;)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt; (&lt;code&gt;naive_chunk_kda&lt;/code&gt; lines 138-139)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;A_inv&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;Akk&lt;/span&gt;                                              &lt;span style=&#34;color:#75715e&#34;&gt;# [B, HV, NT, BT, BT]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;w&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;A_inv&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;                                 &lt;span style=&#34;color:#75715e&#34;&gt;# [B, HV, NT, BT, K]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;u&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;A_inv&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;v&lt;/span&gt;                                            &lt;span style=&#34;color:#75715e&#34;&gt;# [B, HV, NT, BT, V]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;qg&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;q&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;                                          &lt;span style=&#34;color:#75715e&#34;&gt;# optional&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;kg&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_last&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;                                 &lt;span style=&#34;color:#75715e&#34;&gt;# for state update&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt;&lt;/p&gt;
+$$
+u_t = \sum_{j \le t} A_{kk}^{-1}[t, j] \, v_j, \qquad w_t = \sum_{j \le t} A_{kk}^{-1}[t, j] \, \beta_j \, k_j \, \exp_2(g_j)
+$$$$
+k_{g,t} = k_t \odot \exp_2(g_{\text{last}} - g_t), \qquad q_{g,t} = q_t \odot \exp_2(g_t)
+$$&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $k[B, T, H, K]$, $v[B, T, H_V, V]$, $\beta[B, T, H_V]$, $A = A_{kk}[B, T, H_V, \text{BT}]$, $g_k[B, T, H_V, K]$, optional $q$&lt;/li&gt;
+&lt;li&gt;out: $w[B, T, H_V, K]$, $u[B, T, H_V, V]$ (alias for &lt;code&gt;v_new&lt;/code&gt; later), $k_g[B, T, H_V, K]$, $q_g[B, T, H_V, K]?$&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(NT, B*HV)&lt;/code&gt;. Each program loops over BT rows of $A$, computes $u = A \cdot (\beta_v \odot v)$ for BV-tiles of $V$, then $w = A \cdot (\beta \odot k \odot \exp(g))$ for BK-tiles of $K$ (lines 92-128). Same program writes $q_g$ and $k_g$ if requested.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;3-cp-pre-processing--only-when-cp_context-is-not-none&#34;&gt;3. CP pre-processing — only when &lt;code&gt;cp_context is not None&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;&lt;code&gt;chunk_gated_delta_rule_fwd_h_pre_process&lt;/code&gt; (&lt;code&gt;fla/ops/cp/chunk_delta_h.py:747&lt;/code&gt;) builds the &lt;strong&gt;initial state for this rank&lt;/strong&gt; by gathering per-rank chunk-summary matrices from earlier ranks. It uses two Triton kernels plus an all-gather.&lt;/p&gt;
+&lt;h3 id=&#34;3a-pre_process_fwd_kernel_merged-skip-on-is_last_rank&#34;&gt;3a. &lt;code&gt;pre_process_fwd_kernel_merged&lt;/code&gt; (skip on &lt;code&gt;is_last_rank&lt;/code&gt;)&lt;/h3&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/cp/chunk_delta_h.py:41&lt;/code&gt;. Each rank computes a &lt;strong&gt;per-rank summary&lt;/strong&gt; $(h_{\text{rank}}, M_{\text{rank}})$ of shape $[H_V, K, V+K]$, where:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;$h_{\text{rank}}$ (the $[:, :, :V]$ part) is the &amp;ldquo;forced&amp;rdquo; state contribution of this rank&amp;rsquo;s tokens assuming $h_0 = 0$:&lt;/li&gt;
+&lt;/ul&gt;
+$$
+h_{\text{rank}} = \sum_t k_t^\top \bigl(v_t - w_t \, h_{t-1}\bigr) \cdot \exp_2(g_{\text{last}} - g_t)
+$$&lt;ul&gt;
+&lt;li&gt;$M_{\text{rank}}$ (the $[:, :, V:]$ part, $K \times K$) is the chunked transition matrix:&lt;/li&gt;
+&lt;/ul&gt;
+$$
+M_{\text{rank}} = \prod_t \bigl(\text{diag}(\exp_2(g_{\text{last}})) - k_t^\top w_t\bigr)
+$$&lt;p&gt;$M_{\text{rank}}$ propagates an arbitrary $h_0$ through this rank&amp;rsquo;s tokens.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt; (conceptual)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# h0 arbitrary; for the rank starting fresh, h0=0&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h0&lt;/span&gt;                                              &lt;span style=&#34;color:#75715e&#34;&gt;# [HV, K, V]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;M&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;eye&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;                                          &lt;span style=&#34;color:#75715e&#34;&gt;# [HV, K, K]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;chunk&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;rank_chunks&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;v_new&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;v_chunk&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;w_chunk&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt;                   &lt;span style=&#34;color:#75715e&#34;&gt;# delta-rule update&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;v_new&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_last&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_chunk&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;                  &lt;span style=&#34;color:#75715e&#34;&gt;# gate-align to chunk end&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_last&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_chunk&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;v_new&lt;/span&gt;         &lt;span style=&#34;color:#75715e&#34;&gt;# state update&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;M&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;diag&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_last&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;))&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_chunk&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;w_chunk&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;M&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# Output: hm[:, :, :V] = h, hm[:, :, V:] = M  (per rank, [HV, K, V+K])&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $k, w, u, g_k$ (only last sequence via &lt;code&gt;cu_seqlens[-2:]&lt;/code&gt;), $\text{bg} = \text{None}$ for KDA (KDA path uses &lt;code&gt;USE_GK=True&lt;/code&gt;, &lt;code&gt;USE_BG=False&lt;/code&gt;)&lt;/li&gt;
+&lt;li&gt;out: $h_m[H_V, K, V+K]$ (fp32)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(cdiv(V, BLOCK_SIZE) + cdiv(K, BLOCK_SIZE), HV)&lt;/code&gt;. Each program handles either the $h$ part ($i_{\text{col}} &lt; \text{cdiv}(V, \text{BS})$, computes a $[64, \text{BLOCK\_SIZE}]$ tile of $h$ via the recurrence) or the $M$ part ($i_{\text{col}} \ge \text{cdiv}(V, \text{BS})$, computes a $[\text{BK1}, \text{BLOCK\_SIZE}]$ tile of $M$). Note $\text{BK1} = \text{next\_power\_of\_2}(K)$.&lt;/p&gt;
+&lt;h3 id=&#34;3b-all_gather_into_tensor&#34;&gt;3b. &lt;code&gt;all_gather_into_tensor&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;A &lt;code&gt;torch.distributed&lt;/code&gt; collective (not Triton) — gathers $h_m$ across all CP ranks into $ag_{hm}[\text{world\_size}, H_V, K, V+K]$. See &lt;code&gt;fla/ops/cp/comm.py&lt;/code&gt;.&lt;/p&gt;
+&lt;h3 id=&#34;3c-merge_fwd_bwd_kernel-with-forwardtrue-skip-on-is_first_rank&#34;&gt;3c. &lt;code&gt;merge_fwd_bwd_kernel&lt;/code&gt; with &lt;code&gt;FORWARD=True&lt;/code&gt; (skip on &lt;code&gt;is_first_rank&lt;/code&gt;)&lt;/h3&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/cp/chunk_delta_h.py:332&lt;/code&gt;. Folds the per-rank summaries from all preceding ranks into this rank&amp;rsquo;s &lt;code&gt;initial_state&lt;/code&gt;.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt;&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# h0 for this rank = composition of all previous ranks&amp;#39; (h_rank, M_rank)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;zeros&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;HV&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;K&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;V&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;prev_rank&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;ranks_before_me&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;:&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;h_prev&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;,&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;M_prev&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;ag_hm&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;prev_rank&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt;              &lt;span style=&#34;color:#75715e&#34;&gt;# h_prev: [K, V], M_prev: [K, K]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;M_prev&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h_prev&lt;/span&gt;                        &lt;span style=&#34;color:#75715e&#34;&gt;# fold previous rank&amp;#39;s contribution&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;initial_state&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#ae81ff&#34;&gt;0&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt;                               &lt;span style=&#34;color:#75715e&#34;&gt;# [N=1, HV, K, V]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt;&lt;/p&gt;
+$$
+h_0^{(\text{this rank})} = \sum_{r \in \text{prev\_ranks}} \left( \prod_{r&#39; \le r} M_{r&#39;} \right) h_r \;=\; M_{r_1} h_{r_0} + M_{r_2}(M_{r_1} h_{r_0} + h_{r_1}) + \cdots
+$$&lt;p&gt;Iteratively: $h \leftarrow M_r \, h + h_r$ for each previous rank $r$ in order.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $ag_{hm}[\text{world\_size}, H_V, K, V+K]$, $\text{pre\_num\_ranks}$, $\text{rank}$&lt;/li&gt;
+&lt;li&gt;out: $\text{initial\_state}[N, H_V, K, V]$ (or $[N, H_V, V, K]$ if &lt;code&gt;state_v_first&lt;/code&gt;)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid (CP mode)&lt;/strong&gt;: &lt;code&gt;(cdiv(V, BV), HV)&lt;/code&gt; — $i_v$ tiles $V$, $i_h$ is the head. Each program loops over $\text{pre\_num\_ranks}$ previous ranks, loads $(h_{\text{prev}}, M_{\text{prev}})$ tiles, and accumulates $h = M_{\text{prev}} \, h + h_{\text{prev}}$ (line 441-453). When &lt;code&gt;state_v_first=True&lt;/code&gt; the layout is transposed: $h^\top{}&#39; = h^\top \, M^\top + h_{\text{prev}}^\top$.&lt;/p&gt;
+&lt;h3 id=&#34;3d-compress_h0-flaopscpchunk_delta_hpy923--pure-torch&#34;&gt;3d. &lt;code&gt;compress_h0&lt;/code&gt; (&lt;code&gt;fla/ops/cp/chunk_delta_h.py:923&lt;/code&gt;) — pure torch&lt;/h3&gt;
+&lt;p&gt;Returns &lt;code&gt;initial_state[:1].clone()&lt;/code&gt;. Only the first sequence in the local batch can be a CP continuation, so the rest is dropped to save memory for &lt;code&gt;save_for_backward&lt;/code&gt;. No kernel.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;4-inter-chunk-state-recurrence--chunk_gated_delta_rule_fwd_h&#34;&gt;4. Inter-chunk state recurrence — &lt;code&gt;chunk_gated_delta_rule_fwd_h&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/common/chunk_delta_h.py:50&lt;/code&gt;, kernel &lt;code&gt;chunk_gated_delta_rule_fwd_kernel_h_blockdim64&lt;/code&gt;. Computes the per-chunk hidden states $h[0 \ldots \text{NT}-1]$ and $v_{\text{new}}$ (the delta-rule-corrected values), using the &lt;code&gt;initial_state&lt;/code&gt; from step 3 (or the user-supplied one in non-CP mode).&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt; (matches &lt;code&gt;naive_chunk_kda&lt;/code&gt; lines 160-163)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;S&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;initial_state&lt;/span&gt;                                  &lt;span style=&#34;color:#75715e&#34;&gt;# [N, HV, K, V]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;v_new_chunks&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;[]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#00a8c8&#34;&gt;for&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;in&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;range&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;NT&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;):&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;v_new&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;u_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;w_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;S&lt;/span&gt;                          &lt;span style=&#34;color:#75715e&#34;&gt;# delta-rule: subtract predicted from v&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;v_new_gated&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;v_new&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_last_i&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;-&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;g_i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt;      &lt;span style=&#34;color:#75715e&#34;&gt;# align to chunk end&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;h&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;[&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;]&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;S&lt;/span&gt;                                       &lt;span style=&#34;color:#75715e&#34;&gt;# store state at chunk start&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    &lt;span style=&#34;color:#111&#34;&gt;S&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;S&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;*&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;exp&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;g_last_i&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;k_i&lt;/span&gt;&lt;span style=&#34;color:#f92672&#34;&gt;.&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;T&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;v_new_gated&lt;/span&gt;    &lt;span style=&#34;color:#75715e&#34;&gt;# state update with gated new value&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;final_state&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;S&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt; (per chunk $i$, with $S$ the running state)&lt;/p&gt;
+$$
+v_{\text{new}}^{(i)} = u^{(i)} - w^{(i)} \, S_{i-1}
+$$$$
+\tilde{v}^{(i)}_t = v_{\text{new},t}^{(i)} \odot \exp_2(g_{\text{last}}^{(i)} - g_t)
+$$$$
+S_i = \text{diag}(\exp_2(g_{\text{last}}^{(i)})) \, S_{i-1} + k^{(i)\,\top} \, \tilde{v}^{(i)}
+$$$$
+h[i] = S_{i-1}, \qquad \text{final\_state} = S_{\text{NT}}
+$$&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $k[B, T, H, K]$, $w[B, T, H_V, K]$, $u[B, T, H_V, V]$, $g[B, T, H_V]?$, $g_k[B, T, H_V, K]?$, $\text{initial\_state}[N, H_V, K, V]?$&lt;/li&gt;
+&lt;li&gt;out: $h[B, \text{NT}, H_V, K, V]$ (or $[B, \text{NT}, H_V, V, K]$ if &lt;code&gt;state_v_first&lt;/code&gt;), $v_{\text{new}}[B, T, H_V, V]$, $\text{final\_state}[N, H_V, K, V]?$&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(cdiv(V, BV) * N * HV,)&lt;/code&gt; — one program per (V-tile, sequence, head). Each program iterates NT chunks, maintaining 1-4 register tiles of size $[64, \text{BV}]$ (one per 64-wide $K$ slice, since $K \le 256$). Per chunk: stores current $h$ tile, computes $v_{\text{new}} = u - w \, h$, applies gate decay $\exp_2(g_{\text{last}} - g)$, decays $h$ by $\exp_2(g_{\text{last}})$ and $\exp_2(g_{k,\text{last}})$ (per-channel), then $h \mathrel{+}= k^\top v_{\text{new}}$. Final chunk&amp;rsquo;s $h$ is stored to &lt;code&gt;final_state&lt;/code&gt;.&lt;/p&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;5-output-projection--chunk_gla_fwd_o_gk--chunk_gla_fwd_kernel_o&#34;&gt;5. Output projection — &lt;code&gt;chunk_gla_fwd_o_gk&lt;/code&gt; → &lt;code&gt;chunk_gla_fwd_kernel_o&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;File: &lt;code&gt;fla/ops/gla/chunk.py:345&lt;/code&gt;. Computes the final attention output by combining the inter-chunk state contribution and the intra-chunk attention.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Torch reference&lt;/strong&gt; (&lt;code&gt;naive_chunk_kda&lt;/code&gt; line 161)&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-python&#34; data-lang=&#34;python&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#75715e&#34;&gt;# o_i = (q_i * exp(g_i)) @ h[i] + Aqk_i @ v_new_i&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&lt;span style=&#34;color:#111&#34;&gt;o&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;=&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;(&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;qg&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;h_inter&lt;/span&gt;&lt;span style=&#34;color:#111&#34;&gt;)&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;+&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;Aqk&lt;/span&gt; &lt;span style=&#34;color:#f92672&#34;&gt;@&lt;/span&gt; &lt;span style=&#34;color:#111&#34;&gt;v_new&lt;/span&gt;                  &lt;span style=&#34;color:#75715e&#34;&gt;# [B, HV, NT, BT, V]&lt;/span&gt;
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;&lt;strong&gt;Mathematical formula&lt;/strong&gt;&lt;/p&gt;
+$$
+o^{(i)} = \bigl(q^{(i)} \odot \exp_2(g^{(i)})\bigr) \, h[i] \cdot \text{scale} + A_{qk}^{(i)} \, v_{\text{new}}^{(i)}
+$$&lt;p&gt;&lt;strong&gt;Shapes&lt;/strong&gt;:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;in: $q[B, T, H, K]$, $v = v_{\text{new}}[B, T, H_V, V]$, $g[B, T, H_V, K]$, $A = A_{qk}[B, T, H_V, \text{BT}]$, $h[B, \text{NT}, H_V, K, V]$, $\text{scale}$&lt;/li&gt;
+&lt;li&gt;out: $o[B, T, H_V, V]$ (zeros-initialized — vLLM pads $v$)&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;Grid&lt;/strong&gt;: &lt;code&gt;(cdiv(V, BV), NT, B*HV)&lt;/code&gt; — $i_v$ tiles $V$, $i_t$ is the chunk, $i_{bh}$ is batch×value-head. Each program:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;Loops $i_k$ over $K$-tiles, loads $q, g, h$ tiles, accumulates $b_o = (q \odot \exp_2(g)) \, h$.&lt;/li&gt;
+&lt;li&gt;Multiplies by $\text{scale}$.&lt;/li&gt;
+&lt;li&gt;Loads $v_{\text{new}}$ and the lower-triangular $A_{qk}$ row for this chunk, adds $A_{qk} \, v_{\text{new}}$.&lt;/li&gt;
+&lt;li&gt;Stores $o$.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;hr&gt;
+&lt;h2 id=&#34;summary-of-program-division-patterns&#34;&gt;Summary of program-division patterns&lt;/h2&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Kernel&lt;/th&gt;
+					&lt;th&gt;Grid&lt;/th&gt;
+					&lt;th&gt;Per-program tile&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;kda_gate_chunk_cumsum_vector_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(cdiv(K,BS), NT, B*H)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[\text{BT}, \text{BS}]$ gate tile&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;chunk_local_cumsum_vector_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(cdiv(K,BS), NT, B*H)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[\text{BT}, \text{BS}]$ gate tile&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;chunk_kda_fwd_kernel_intra_token_parallel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(B*T, cdiv(HV,BH))&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;one token row, $\text{BH}$ heads&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;chunk_kda_fwd_kernel_intra_sub_chunk&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(NT, NC, B*HV)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[\text{BC}, \text{BK}]$ sub-chunk × $K$-tile&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;chunk_kda_fwd_kernel_inter_solve_fused&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(NT, B*HV)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;full $\text{BT} \times \text{BT}$ chunk (4×4 BC blocks)&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;recompute_w_u_fwd_kda_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(NT, B*HV)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$\text{BT}$ rows of $w, u, q_g, k_g$&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;pre_process_fwd_kernel_merged&lt;/code&gt; (CP)&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(cdiv(V,BS)+cdiv(K,BS), HV)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[64, \text{BS}]$ of $h$ or $[\text{BK1}, \text{BS}]$ of $M$&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;merge_fwd_bwd_kernel&lt;/code&gt; (CP)&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(cdiv(V,BV), HV)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[\text{BK}, \text{BV}]$ tile of &lt;code&gt;initial_state&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;chunk_gated_delta_rule_fwd_kernel_h_blockdim64&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(cdiv(V,BV)*N*HV,)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[64, \text{BV}]$ state tile, NT-chunk loop&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;chunk_gla_fwd_kernel_o&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(cdiv(V,BV), NT, B*HV)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$[\text{BT}, \text{BV}]$ output tile&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;h2 id=&#34;cp-flow-recap&#34;&gt;CP flow recap&lt;/h2&gt;
+&lt;p&gt;In non-CP mode, step 3 is skipped and &lt;code&gt;initial_state&lt;/code&gt; flows directly from the user into step 4. In CP mode:&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;Each non-last rank computes its $(h_{\text{rank}}, M_{\text{rank}})$ summary (3a) — $M_{\text{rank}}$ is the linear transfer matrix that propagates any $h_0$ across this rank&amp;rsquo;s tokens.&lt;/li&gt;
+&lt;li&gt;Summaries are all-gathered (3b).&lt;/li&gt;
+&lt;li&gt;Each non-first rank folds all preceding ranks&amp;rsquo; summaries into its &lt;code&gt;initial_state&lt;/code&gt; (3c) via $h \leftarrow M_r \, h + h_r$.&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;compress_h0&lt;/code&gt; (3d) trims to a single sequence for backward&amp;rsquo;s &lt;code&gt;save_for_backward&lt;/code&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;This avoids ever materializing or communicating full $[K, V]$ states per chunk across ranks — only one $[K, V+K]$ summary per rank is gathered, giving CP overhead that&amp;rsquo;s independent of sequence length.&lt;/p&gt;
+- https://zhixuan-zxli.github.io/llm/kda_chunk_fwd_kernels/ - </description>
+        </item>
     
     
     
@@ -844,63 +1166,6 @@ is still promoted — the failed range is recomputed locally.&lt;/li&gt;
     &lt;/div&gt;
   &lt;/div&gt;
 &lt;/div&gt;- https://zhixuan-zxli.github.io/llm/causal_conv/ - </description>
-        </item>
-    
-    
-    
-        <item>
-        <title>Zero-bubble async scheduling for spec decoding</title>
-        <link>https://zhixuan-zxli.github.io/llm/async_scheduling/</link>
-        <pubDate>Sun, 19 Jul 2026 00:00:00 +0000</pubDate>
-        
-        <guid>https://zhixuan-zxli.github.io/llm/async_scheduling/</guid>
-        <description>Zhixuan&#39;s Blog https://zhixuan-zxli.github.io/llm/async_scheduling/ -&lt;blockquote&gt;
-&lt;p&gt;&lt;strong&gt;vLLM PR #32951&lt;/strong&gt; (refactor of #29957) — how the CPU stops waiting on the GPU
-when async scheduling meets spec decoding.&lt;/p&gt;
-&lt;/blockquote&gt;
-&lt;h2 id=&#34;recap-async-scheduling-without-spec-decode&#34;&gt;Recap: async scheduling without spec decode&lt;/h2&gt;
-&lt;ul&gt;
-&lt;li&gt;Scheduler runs &lt;strong&gt;one step ahead&lt;/strong&gt;: while the GPU executes step &lt;em&gt;N&lt;/em&gt;, the CPU
-prepares step &lt;em&gt;N+1&lt;/em&gt;.&lt;/li&gt;
-&lt;li&gt;Sampled tokens of step &lt;em&gt;N&lt;/em&gt; are &lt;strong&gt;not needed&lt;/strong&gt; to prepare &lt;em&gt;N+1&lt;/em&gt; — the CPU
-writes &lt;code&gt;-1&lt;/code&gt; &lt;strong&gt;placeholders&lt;/strong&gt; and patches them later.&lt;/li&gt;
-&lt;li&gt;CPU prep of &lt;em&gt;N+1&lt;/em&gt; fully overlaps GPU execution of &lt;em&gt;N&lt;/em&gt; → no bubble.&lt;/li&gt;
-&lt;/ul&gt;
-&lt;p&gt;&lt;strong&gt;Spec decode breaks this&lt;/strong&gt;: to prepare step &lt;em&gt;N+1&lt;/em&gt;, the CPU must know how many
-draft tokens were &lt;strong&gt;accepted&lt;/strong&gt; in step &lt;em&gt;N&lt;/em&gt; (rejection sampler output), because
-&lt;code&gt;num_computed_tokens&lt;/code&gt;, &lt;code&gt;seq_lens&lt;/code&gt;, &lt;code&gt;positions&lt;/code&gt;, &lt;code&gt;slot_mapping&lt;/code&gt; all depend on it.&lt;/p&gt;
-&lt;hr&gt;
-&lt;h2 id=&#34;the-fix-three-mechanisms&#34;&gt;The fix: three mechanisms&lt;/h2&gt;
-&lt;ol&gt;
-&lt;li&gt;&lt;strong&gt;Optimistic CPU prep&lt;/strong&gt; — &lt;code&gt;_update_states&lt;/code&gt; assumes &lt;em&gt;all&lt;/em&gt; drafts accepted;
-emits &lt;code&gt;-1&lt;/code&gt; placeholders for &lt;code&gt;prev_num_draft_len&lt;/code&gt; tokens and a
-&lt;code&gt;deferred_spec_decode_corrections&lt;/code&gt; closure instead of syncing.
-&lt;code&gt;_prepare_inputs&lt;/code&gt; builds &lt;code&gt;optimistic_seq_lens_cpu&lt;/code&gt;.&lt;/li&gt;
-&lt;li&gt;&lt;strong&gt;GPU-side correction&lt;/strong&gt; — &lt;code&gt;update_num_computed_tokens_for_batch_change&lt;/code&gt;
-repairs &lt;code&gt;num_computed_tokens&lt;/code&gt; / &lt;code&gt;num_accepted_tokens&lt;/code&gt; &lt;strong&gt;on the GPU&lt;/strong&gt; using
-last step&amp;rsquo;s &lt;code&gt;valid_sampled_token_count_gpu&lt;/code&gt; (never left the device).
-&lt;code&gt;positions&lt;/code&gt;, &lt;code&gt;seq_lens&lt;/code&gt;, &lt;code&gt;slot_mapping&lt;/code&gt; (&lt;code&gt;_compute_slot_mapping_kernel&lt;/code&gt;,
-triton) are now computed GPU-side from the corrected values.&lt;/li&gt;
-&lt;li&gt;&lt;strong&gt;Deferred CPU correction&lt;/strong&gt; — after &lt;code&gt;execute_model&lt;/code&gt; has &lt;em&gt;launched&lt;/em&gt; step
-N+1&amp;rsquo;s kernels, the closure runs &lt;code&gt;_get_valid_sampled_token_count()&lt;/code&gt; and fixes
-CPU bookkeeping (&lt;code&gt;req_state.num_computed_tokens&lt;/code&gt;,
-&lt;code&gt;input_batch.num_computed_tokens_cpu&lt;/code&gt;). The sync overlaps GPU work.&lt;/li&gt;
-&lt;/ol&gt;
-&lt;hr&gt;
-&lt;h2 id=&#34;timeline&#34;&gt;Timeline&lt;/h2&gt;
-&lt;ul&gt;
-&lt;li&gt;vLLM 0.14: bubbles between &amp;ldquo;target fwd N&amp;rdquo; &amp;amp; &amp;ldquo;samp N&amp;rdquo;, and between &amp;ldquo;MTP N&amp;rdquo; &amp;amp; &amp;ldquo;target fwd N+1&amp;rdquo;; blocking and redundant D2H copies&lt;/li&gt;
-&lt;/ul&gt;
-&lt;img src=&#34;https://zhixuan-zxli.github.io/slides/async_scheduling-1.drawio.svg&#34; alt=&#34;Async-1&#34; style=&#34;width: auto; height: 50%;&#34;/&gt;
-&lt;ul&gt;
-&lt;li&gt;openPangu 2.0: remove the first buble and the redundant copy&lt;/li&gt;
-&lt;/ul&gt;
-&lt;img src=&#34;https://zhixuan-zxli.github.io/slides/async_scheduling-2.drawio.svg&#34; alt=&#34;Async-2&#34; style=&#34;width: auto; height: 50%;&#34;/&gt;
-&lt;ul&gt;
-&lt;li&gt;vLLM 0.25: remove the blocking D2H from the critical path; GPU correction done by Triton kernel; CPU correction is deferred&lt;/li&gt;
-&lt;/ul&gt;
-&lt;img src=&#34;https://zhixuan-zxli.github.io/slides/async_scheduling-3.drawio.svg&#34; alt=&#34;Async-3&#34; style=&#34;width: auto; height: 50%;&#34;/&gt;
-- https://zhixuan-zxli.github.io/llm/async_scheduling/ - </description>
         </item>
     
     

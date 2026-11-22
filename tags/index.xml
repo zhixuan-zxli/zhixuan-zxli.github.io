@@ -10,9 +10,16 @@
 		
 		
 		
-			<lastBuildDate>Thu, 29 Oct 2026 00:00:00 +0000</lastBuildDate>
+			<lastBuildDate>Sun, 22 Nov 2026 00:00:00 +0000</lastBuildDate>
 		
 			<atom:link href="https://zhixuan-zxli.github.io/tags/index.xml" rel="self" type="application/rss+xml" />
+			<item>
+				<title>VLLM</title>
+				<link>https://zhixuan-zxli.github.io/tags/vllm/</link>
+				<pubDate>Sun, 22 Nov 2026 00:00:00 +0000</pubDate>
+				<guid>https://zhixuan-zxli.github.io/tags/vllm/</guid>
+				<description></description>
+			</item>
 			<item>
 				<title>DeepSeek</title>
 				<link>https://zhixuan-zxli.github.io/tags/deepseek/</link>
@@ -25,13 +32,6 @@
 				<link>https://zhixuan-zxli.github.io/tags/qwen/</link>
 				<pubDate>Thu, 29 Oct 2026 00:00:00 +0000</pubDate>
 				<guid>https://zhixuan-zxli.github.io/tags/qwen/</guid>
-				<description></description>
-			</item>
-			<item>
-				<title>VLLM</title>
-				<link>https://zhixuan-zxli.github.io/tags/vllm/</link>
-				<pubDate>Thu, 29 Oct 2026 00:00:00 +0000</pubDate>
-				<guid>https://zhixuan-zxli.github.io/tags/vllm/</guid>
 				<description></description>
 			</item>
 			<item>

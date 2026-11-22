@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head>
-<title>Model Runner V2</title>
+<title>Model Runner V2 (2026/11/22 updated)</title>
 
 
 
@@ -200,6 +200,70 @@
 					
 						
 						
+						
+						
+							
+								
+									<ul>
+								
+							
+						
+						
+							<li>
+								<a href="#21-engine-step" class="nav-21-engine-step">
+									2.1 Engine step
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#22-forward-on-the-worker" class="nav-22-forward-on-the-worker">
+									2.2 Forward on the worker
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#23-sampling-on-the-worker" class="nav-23-sampling-on-the-worker">
+									2.3 Sampling on the worker
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+							
+								</ul>
+							
 						
 						
 						
@@ -774,6 +838,52 @@
 						
 						
 						
+							
+								
+									<ul>
+								
+							
+						
+						
+							<li>
+								<a href="#111-enginecorestep_with_batch_queue" class="nav-111-enginecorestep_with_batch_queue">
+									11.1 EngineCore.step_with_batch_queue()
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#112-reconcile-host-and-worker-progress" class="nav-112-reconcile-host-and-worker-progress">
+									11.2 Reconcile host and worker progress
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+							
+								</ul>
+							
+						
+						
 						
 							<li>
 								<a href="#12-suggested-reading-order" class="nav-12-suggested-reading-order">
@@ -838,12 +948,12 @@
                 
             >
                 <div class="post-title">
-                    Model Runner V2
+                    Model Runner V2 (2026/11/22 updated)
                     
                     <div class="post-meta">
                         
                         <time itemprop="datePublished">
-                            2026-08-21 00:00
+                            2026-11-21 00:00
                         </time>
                         
 
@@ -878,17 +988,17 @@ processing.</p>
 <pre tabindex="0"><code class="language-mermaid" data-lang="mermaid">flowchart TD
     S[&#34;SchedulerOutput&#34;] --&gt; R[&#34;GPUModelRunner.execute_model&#34;]
     R --&gt; U[&#34;Update request and KV state&#34;]
-    U --&gt; I[&#34;prepare_inputs&#34;]
+    U --&gt; D[&#34;dispatch_cg_and_sync_dp&#34;]
+    D --&gt; I[&#34;prepare_inputs&#34;]
     I --&gt; A[&#34;prepare_attn&#34;]
-    A --&gt; D[&#34;dispatch_cg_and_sync_dp&#34;]
-    D --&gt; M[&#34;ModelState.prepare_inputs / prepare_attn&#34;]
+    A --&gt; M[&#34;ModelState.prepare_attn / prepare_inputs&#34;]
     M --&gt; F[&#34;Model forward: eager, PIECEWISE, or FULL CUDA graph&#34;]
     F --&gt; X[&#34;ExecuteModelState&#34;]
     X --&gt; T[&#34;sample_tokens&#34;]
     T --&gt; L[&#34;Compute logits and sample&#34;]
     L --&gt; P[&#34;postprocess_sampled&#34;]
     P --&gt; G[&#34;Speculator proposal and KV connector&#34;]
-    G --&gt; O[&#34;AsyncOutput / ModelRunnerOutput&#34;]
+    G --&gt; O[&#34;Return AsyncOutput / ModelRunnerOutput&#34;]
 
     R -. &#34;last PP rank&#34; .-&gt; T
     R -. &#34;non-last PP rank&#34; .-&gt; PP[&#34;IntermediateTensors&#34;]
@@ -951,26 +1061,65 @@ processing.</p>
 <a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu_worker.py"><code>gpu_worker.py</code></a> around the MRV2 construction
 branch.</p>
 <h2 id="2-lifecycle-of-one-step">2. Lifecycle of one step</h2>
-<p>The public step is split into a forward phase and a result phase:</p>
-<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>SchedulerOutput
-</span></span><span style="display:flex;"><span>      |
-</span></span><span style="display:flex;"><span>      v
-</span></span><span style="display:flex;"><span>execute_model()
-</span></span><span style="display:flex;"><span>      |-- request/KV state updates
-</span></span><span style="display:flex;"><span>      |-- input and attention metadata preparation
-</span></span><span style="display:flex;"><span>      |-- model forward
-</span></span><span style="display:flex;"><span>      `-- save ExecuteModelState
-</span></span><span style="display:flex;"><span>                |
-</span></span><span style="display:flex;"><span>                v
-</span></span><span style="display:flex;"><span>sample_tokens() or pool()
-</span></span><span style="display:flex;"><span>      |-- logits/sampling or pooling
-</span></span><span style="display:flex;"><span>      |-- update GPU request state
-</span></span><span style="display:flex;"><span>      |-- speculative draft proposal
-</span></span><span style="display:flex;"><span>      `-- asynchronous output copy
-</span></span></code></pre></div><p>This split is important for asynchronous scheduling. The engine can enqueue a
-forward and then enqueue sampling without synchronously materializing the
-result on the host. See <a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/engine/core.py"><code>EngineCore.step_with_batch_queue()</code></a>
-and <a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/async_utils.py"><code>AsyncOutput</code></a>.</p>
+<h3 id="21-engine-step">2.1 Engine step</h3>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>EngineCore.step_with_batch_queue()
+</span></span><span style="display:flex;"><span>├─ Scheduler.schedule() → SchedulerOutput
+</span></span><span style="display:flex;"><span>├─ model_executor.execute_model(..., non_block=True)
+</span></span><span style="display:flex;"><span>├─ Scheduler.get_grammar_bitmask()  [generation]
+</span></span><span style="display:flex;"><span>├─ model_executor.sample_tokens(..., non_block=True)  [generation]
+</span></span><span style="display:flex;"><span>└─ Scheduler.update_from_output() → EngineCoreOutputs
+</span></span></code></pre></div><p>The batch queue lets the engine submit the forward and sampling calls before
+waiting for the batch&rsquo;s output.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/engine/core.py#L625"><code>EngineCore.step_with_batch_queue()</code></a>.</p>
+<h3 id="22-forward-on-the-worker">2.2 Forward on the worker</h3>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>GPUModelRunner.execute_model(scheduler_output)
+</span></span><span style="display:flex;"><span>├─ BlockTables.apply_staged_writes()
+</span></span><span style="display:flex;"><span>├─ get_uniform_token_count()
+</span></span><span style="display:flex;"><span>├─ dispatch_cg_and_sync_dp()
+</span></span><span style="display:flex;"><span>├─ prepare_inputs() → InputBatch
+</span></span><span style="display:flex;"><span>├─ prepare_attn() → block tables and slot mappings
+</span></span><span style="display:flex;"><span>│  ├─ PCPManager.prepare_attn()  [if PCP is enabled]
+</span></span><span style="display:flex;"><span>│  ├─ BlockTables.gather_block_tables()  [without PCP]
+</span></span><span style="display:flex;"><span>│  └─ BlockTables.compute_slot_mappings()  [without PCP]
+</span></span><span style="display:flex;"><span>├─ ModelState.preprocess_state()
+</span></span><span style="display:flex;"><span>├─ build_slot_mappings_by_layer()
+</span></span><span style="display:flex;"><span>├─ ModelState.prepare_attn()
+</span></span><span style="display:flex;"><span>│  └─ build_attn_metadata()  [default state]
+</span></span><span style="display:flex;"><span>├─ ModelState.prepare_inputs()
+</span></span><span style="display:flex;"><span>├─ FULL
+</span></span><span style="display:flex;"><span>│  ├─ KVConnector.pre_forward()
+</span></span><span style="display:flex;"><span>│  └─ ModelCudaGraphManager.run_fullgraph() → graph.replay()
+</span></span><span style="display:flex;"><span>├─ PIECEWISE or NONE
+</span></span><span style="display:flex;"><span>│  └─ with set_forward_context(...)
+</span></span><span style="display:flex;"><span>│     ├─ KVConnector.pre_forward()
+</span></span><span style="display:flex;"><span>│     ├─ CudaGraphManager.run_pw_graph()  [PIECEWISE]
+</span></span><span style="display:flex;"><span>│     └─ self.model(**model_inputs)  [NONE / eager]
+</span></span><span style="display:flex;"><span>└─ ExecuteModelState(...) → self.execute_model_state
+</span></span></code></pre></div><p>When there are no tokens to run, <code>execute_model()</code> returns
+<code>KVConnector.no_forward()</code> before preparing inputs. For a forward that runs,
+the runner saves <code>ExecuteModelState</code> on each PP rank. It returns
+<code>IntermediateTensors</code> on earlier ranks and <code>None</code> on the last rank.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/model_runner.py#L1209"><code>GPUModelRunner.execute_model()</code></a>,
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/dp_utils.py#L88"><code>dispatch_cg_and_sync_dp()</code></a>,
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/model_states/default.py#L132"><code>DefaultModelState.prepare_attn()</code></a>.</p>
+<h3 id="23-sampling-on-the-worker">2.3 Sampling on the worker</h3>
+<p><code>sample_tokens()</code> consumes the <code>ExecuteModelState</code> saved by the forward.</p>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>GPUModelRunner.sample_tokens(grammar_output)
+</span></span><span style="display:flex;"><span>├─ maybe_restore_pcp_for_sampling()
+</span></span><span style="display:flex;"><span>├─ sample()
+</span></span><span style="display:flex;"><span>│  ├─ self.model.compute_logits()
+</span></span><span style="display:flex;"><span>│  └─ RejectionSampler.__call__()  [draft tokens and rejection sampler present]
+</span></span><span style="display:flex;"><span>├─ PromptLogprobsWorker.compute_prompt_logprobs()
+</span></span><span style="display:flex;"><span>├─ AsyncOutput(...)  [start device-to-host copy]
+</span></span><span style="display:flex;"><span>├─ postprocess_sampled()
+</span></span><span style="display:flex;"><span>│  ├─ post_update()
+</span></span><span style="display:flex;"><span>│  └─ ModelState.postprocess_state()
+</span></span><span style="display:flex;"><span>├─ self.speculator.propose()  [if configured]
+</span></span><span style="display:flex;"><span>└─ DraftTokensHandler.set_draft_tokens()  [if speculative steps are enabled]
+</span></span></code></pre></div><p><code>AsyncOutput.get_output()</code> waits for the copy and returns <code>ModelRunnerOutput</code>.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/model_runner.py#L1457"><code>GPUModelRunner.sample_tokens()</code></a>,
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/async_utils.py#L60"><code>AsyncOutput.get_output()</code></a>.</p>
+<p>See <a href="/llm/speculators_v2_walkthrough/">Model Runner V2 Speculators</a> for the draft model paths.</p>
 <h2 id="3-execute_model">3. <code>execute_model</code></h2>
 <p><a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/model_runner.py"><code>GPUModelRunner.execute_model()</code></a>
 coordinates everything needed to launch one model forward.</p>
@@ -1440,6 +1589,46 @@ the exact sampled/rejected result is applied later:</p>
 </span></span></code></pre></div><p>See <a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/input_batch.py#L582"><code>input_batch.py:582</code></a> and
 <a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/worker/gpu/model_runner.py#L1646"><code>model_runner.py:1646</code></a>.</p>
 <h2 id="11-asynchronous-computed-token-synchronization">11. Asynchronous computed-token synchronization</h2>
+<h3 id="111-enginecorestep_with_batch_queue">11.1 <code>EngineCore.step_with_batch_queue()</code></h3>
+<p><code>EngineCore</code> creates a batch deque when <code>max_concurrent_batches &gt; 1</code>. With
+MRV2 async scheduling, its capacity is <code>pipeline_parallel_size + 1</code>, giving
+two slots in the single-stage case.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/engine/core.py#L202"><code>batch queue initialization</code></a>,
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/config/vllm.py#L540"><code>max_concurrent_batches</code></a>.</p>
+<p>For an ordinary generation batch with a ready grammar, the main path is</p>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-python" data-lang="python"><span style="display:flex;"><span><span style="color:#111">scheduler_output</span> <span style="color:#f92672">=</span> <span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">scheduler</span><span style="color:#f92672">.</span><span style="color:#111">schedule</span><span style="color:#111">(</span><span style="color:#f92672">...</span><span style="color:#111">)</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">exec_future</span> <span style="color:#f92672">=</span> <span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">model_executor</span><span style="color:#f92672">.</span><span style="color:#111">execute_model</span><span style="color:#111">(</span>
+</span></span><span style="display:flex;"><span>    <span style="color:#111">scheduler_output</span><span style="color:#111">,</span> <span style="color:#111">non_block</span><span style="color:#f92672">=</span><span style="color:#00a8c8">True</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">)</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">model_executed</span> <span style="color:#f92672">=</span> <span style="color:#111">scheduler_output</span><span style="color:#f92672">.</span><span style="color:#111">total_num_scheduled_tokens</span> <span style="color:#f92672">&gt;</span> <span style="color:#ae81ff">0</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">grammar_output</span> <span style="color:#f92672">=</span> <span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">scheduler</span><span style="color:#f92672">.</span><span style="color:#111">get_grammar_bitmask</span><span style="color:#111">(</span><span style="color:#111">scheduler_output</span><span style="color:#111">)</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">future</span> <span style="color:#f92672">=</span> <span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">model_executor</span><span style="color:#f92672">.</span><span style="color:#111">sample_tokens</span><span style="color:#111">(</span><span style="color:#111">grammar_output</span><span style="color:#111">,</span> <span style="color:#111">non_block</span><span style="color:#f92672">=</span><span style="color:#00a8c8">True</span><span style="color:#111">)</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">batch_queue</span><span style="color:#f92672">.</span><span style="color:#111">appendleft</span><span style="color:#111">((</span><span style="color:#111">future</span><span style="color:#111">,</span> <span style="color:#111">scheduler_output</span><span style="color:#111">,</span> <span style="color:#111">exec_future</span><span style="color:#111">))</span>
+</span></span><span style="display:flex;"><span>
+</span></span><span style="display:flex;"><span><span style="color:#00a8c8">if</span> <span style="color:#111">len</span><span style="color:#111">(</span><span style="color:#111">batch_queue</span><span style="color:#111">)</span> <span style="color:#f92672">&lt;</span> <span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">batch_queue_size</span><span style="color:#111">:</span>
+</span></span><span style="display:flex;"><span>    <span style="color:#00a8c8">return</span> <span style="color:#00a8c8">None</span><span style="color:#111">,</span> <span style="color:#111">model_executed</span>
+</span></span><span style="display:flex;"><span>
+</span></span><span style="display:flex;"><span><span style="color:#111">future</span><span style="color:#111">,</span> <span style="color:#111">scheduler_output</span><span style="color:#111">,</span> <span style="color:#111">exec_model_fut</span> <span style="color:#f92672">=</span> <span style="color:#111">batch_queue</span><span style="color:#f92672">.</span><span style="color:#111">pop</span><span style="color:#111">()</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">model_output</span> <span style="color:#f92672">=</span> <span style="color:#111">future</span><span style="color:#f92672">.</span><span style="color:#111">result</span><span style="color:#111">()</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">_process_aborts_queue</span><span style="color:#111">()</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">engine_core_outputs</span> <span style="color:#f92672">=</span> <span style="color:#111">self</span><span style="color:#f92672">.</span><span style="color:#111">scheduler</span><span style="color:#f92672">.</span><span style="color:#111">update_from_output</span><span style="color:#111">(</span>
+</span></span><span style="display:flex;"><span>    <span style="color:#111">scheduler_output</span><span style="color:#111">,</span> <span style="color:#111">model_output</span>
+</span></span><span style="display:flex;"><span><span style="color:#111">)</span>
+</span></span></code></pre></div><p>The queue retains the output future, its scheduling snapshot, and the forward
+future. <code>appendleft()</code> submits at one end and <code>pop()</code> consumes the oldest batch
+at the other, preserving FIFO reconciliation. While capacity remains, the call
+returns <code>None</code> so the engine can submit more work. Once the queue fills, or
+when there is no new work to submit, it waits on the oldest future and applies
+that batch&rsquo;s output to the scheduler.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/engine/core.py#L625"><code>step_with_batch_queue()</code></a>.</p>
+<p>Pooling and empty batches queue the forward future directly. For structured
+output with <code>pending_structured_output_tokens</code>, the method submits the forward
+first and defers sampling until an earlier output has updated the grammar state.
+The method then builds the grammar bitmask, submits sampling, and enqueues that
+future. With speculative decoding, it also validates draft IDs before building
+the deferred bitmask.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/engine/core.py#L719"><code>deferred sampling</code></a>.</p>
+<h3 id="112-reconcile-host-and-worker-progress">11.2 Reconcile host and worker progress</h3>
 <p>The scheduler and worker do not synchronize by reading the GPU counter back to
 the CPU. Instead:</p>
 <div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>Scheduler schedules batch i
@@ -1449,10 +1638,22 @@ the CPU. Instead:</p>
 </span></span><span style="display:flex;"><span>  -&gt; GPU postprocess advances its GPU counter
 </span></span><span style="display:flex;"><span>  -&gt; sampled output returns to the scheduler
 </span></span><span style="display:flex;"><span>  -&gt; scheduler rolls back rejected/stale speculative tokens
+</span></span></code></pre></div><p>The host counter advances in <code>Scheduler._update_after_schedule()</code>, after the
+step&rsquo;s starting counts have been copied into <code>SchedulerOutput</code>. Async
+scheduling also reserves <code>num_output_placeholders</code> for expected output tokens.
+For live outputs, rejection handling rolls back rejected drafts and the async
+scheduler consumes placeholders as actual tokens arrive.
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/core/sched/scheduler.py#L1317"><code>_update_after_schedule()</code></a>,
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/core/sched/scheduler.py#L1767"><code>rejection rollback</code></a>,
+<a href="https://github.com/vllm-project/vllm/blob/releases/v0.27.0/vllm/v1/core/sched/async_scheduler.py#L19"><code>AsyncScheduler</code></a>.</p>
+<p>For a queue capacity of two, the ordinary generation path proceeds as follows.</p>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>Call 1    submit batch i                         → return without waiting
+</span></span><span style="display:flex;"><span>Call 2    submit batch i+1, wait for batch i      → reconcile batch i
+</span></span><span style="display:flex;"><span>Call 3    submit batch i+2, wait for batch i+1    → reconcile batch i+1
 </span></span></code></pre></div><p>The scheduler therefore has a reconciled prefix followed by an optimistic
-in-flight suffix. With a queue size of two, when scheduling batch <code>i+2</code>, batch
-<code>i</code> is normally already reconciled while batch <code>i+1</code> may still be optimistic.
-With a larger queue, multiple later batches may remain optimistic.</p>
+in-flight suffix. When scheduling batch <code>i+2</code>, batch <code>i</code> has been reconciled
+while batch <code>i+1</code> may still be optimistic. With a larger queue, multiple later
+batches may remain optimistic.</p>
 <p>This design preserves overlap while keeping the GPU’s execution state exact.
 The host-side <code>num_computed_tokens</code> is authoritative for scheduling decisions;
 the runner-side GPU tensor is authoritative for the currently executing GPU
@@ -1480,7 +1681,7 @@ kernels that connect request state to model inputs and outputs.</li>
 
                     
                     <HR width="100%" id="EOF">
-		    <p style="color:#777;">最后修改于 2026-08-21</p>
+		    <p style="color:#777;">最后修改于 2026-11-21</p>
                     
                 </div>
             </div>
@@ -1489,14 +1690,14 @@ kernels that connect request state to model inputs and outputs.</li>
             <nav class="post-pagination">
 
                 
-                <a class="newer-posts" href="/llm/mamba_hybrid/">
-			下回<br>Mamba Hybrid Model State
+                <a class="newer-posts" href="/llm/speculators_v2_walkthrough/">
+			下回<br>MRV2 Speculators: AutoRegresive, Multi-Module MTP and DSpark
                 </a>
                 
                 
                 
-                <a class="older-posts" href="/llm/kda_chunk_fwd_kernels/">
-			上回<br>Chunk KDA Kernels
+                <a class="older-posts" href="/llm/dsv41-fused-operators/">
+			上回<br>DeepSeek V4.1-Flash：SWA / Compressor / Indexer 融合算子
                 </a>
                 
             </nav>

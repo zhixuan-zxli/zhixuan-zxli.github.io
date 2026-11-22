@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warp 内的 ldmatrix 与 MMA</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background: #fff;
+  --foreground: #182235;
+  --muted: #e9eef5;
+  --muted-foreground: #4d5d73;
+  --border: #c9d3e1;
+  --viz-series-1: #3982d9;
+  --viz-series-2: #a24c15;
+  --font-size-base: 14px;
+  font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  background: var(--background);
+  color: var(--foreground);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #151b25;
+    --foreground: #e6edf7;
+    --muted: #253043;
+    --muted-foreground: #a9b7cb;
+    --border: #48556b;
+    --viz-series-1: #6aacf5;
+    --viz-series-2: #f2a563;
+  }
+}
+body {
+  box-sizing: border-box;
+  max-inline-size: 980px;
+  margin: 0 auto;
+  padding: clamp(12px, 3vw, 28px) clamp(8px, 2.5vw, 24px);
+}
+h2, h3, p { margin: 0; }
+h2 { font-size: 1.4rem; font-weight: 600; }
+h3 { font-size: 1rem; font-weight: 600; }
+code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.text-small { font-size: 12px; }
+.text-muted { color: var(--muted-foreground); }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+.viz-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4em 1em; }
+.cursor-interaction { cursor: pointer; }
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+</style>
+</head>
+<body>
+<section id="sm80-warp-layout" aria-labelledby="sm80-warp-title">
+  <h2 id="sm80-warp-title">Warp 内的 ldmatrix 与 MMA</h2>
+  <p class="text-small text-muted"><code>matmul_v1</code> · SM80 · 单次 <code>mma_m16n8k16</code> · stride 64 BF16</p>
+  <div class="viz-row wf-legend text-small">
+    <span><code data-lane></code></span>
+    <span><i class="wf-swatch wf-address" aria-hidden="true"></i>供址覆盖的 8 个元素</span>
+    <span><i class="wf-swatch wf-value" aria-hidden="true"></i>本 lane 持有</span>
+    <span>格内数字为持有者的 lane ID</span>
+  </div>
+
+  <div class="wf-equation">
+    <section class="wf-panel wf-a" data-panel="A" aria-labelledby="sm80-warp-a">
+      <h3 id="sm80-warp-a">A[m,k] · 16 × 16</h3>
+      <p class="text-small text-muted"><code>ldmatrix_x4</code> → A_reg</p>
+      <div class="wf-matrix" data-matrix></div>
+      <p class="wf-operand text-small" data-address></p>
+      <dl class="wf-registers text-small" data-registers aria-label="本 lane 的四个 A 寄存器"></dl>
+    </section>
+    <section class="wf-panel" data-panel="B" aria-labelledby="sm80-warp-b">
+      <h3 id="sm80-warp-b">B[k,n] · 16 × 8</h3>
+      <p class="text-small text-muted"><code>ldmatrix_x2</code> → B_reg</p>
+      <div class="wf-matrix" data-matrix></div>
+      <p class="wf-operand text-small" data-address></p>
+      <dl class="wf-registers text-small" data-registers aria-label="本 lane 的两个 B 寄存器"></dl>
+    </section>
+    <section class="wf-panel" data-panel="D" aria-labelledby="sm80-warp-d">
+      <h3 id="sm80-warp-d">D[m,n] · 16 × 8</h3>
+      <p class="text-small text-muted">MMA · D = A × B + C</p>
+      <div class="wf-matrix" data-matrix></div>
+      <p class="wf-operand text-small"><code>C/D → acc[m][n]</code> · FP32</p>
+      <dl class="wf-registers text-small" data-registers aria-label="本 lane 的四个 FP32 累加器"></dl>
+    </section>
+  </div>
+  <p class="text-small text-muted wf-key"><code>A0</code>、<code>B0</code>：当前 fragment 首址 · 偏移单位：BF16 · B 列内沿 K 连续 · A/B 寄存器：低 16 位 → 高 16 位</p>
+  <p class="sr-only" aria-live="polite" data-status></p>
+</section>
+
+<style>
+  #sm80-warp-layout { color: var(--foreground); }
+  #sm80-warp-layout h2 { margin-block-end: calc(var(--font-size-base) * .25); }
+  #sm80-warp-layout .wf-legend { margin-block: var(--font-size-base); }
+  #sm80-warp-layout .wf-legend > span { display: inline-flex; align-items: center; gap: .35em; }
+  #sm80-warp-layout .wf-swatch { display: inline-block; inline-size: 1.2em; block-size: .75em; box-sizing: border-box; }
+  #sm80-warp-layout .wf-address { border: 2px dashed var(--viz-series-2); }
+  #sm80-warp-layout .wf-value { background: color-mix(in srgb, var(--viz-series-1) 34%, transparent); }
+  #sm80-warp-layout .wf-equation { display: grid; grid-template-columns: minmax(0, 16fr) repeat(2, minmax(0, 9fr)); gap: var(--font-size-base); }
+  #sm80-warp-layout .wf-panel { min-width: 0; }
+  #sm80-warp-layout .wf-panel h3 { margin-block-end: calc(var(--font-size-base) * .25); }
+  #sm80-warp-layout .wf-matrix { margin-block: calc(var(--font-size-base) * .35); }
+  #sm80-warp-layout .wf-matrix svg { display: block; width: 100%; }
+  #sm80-warp-layout .wf-matrix text { font-family: ui-monospace, monospace; text-anchor: middle; dominant-baseline: central; }
+  #sm80-warp-layout .wf-axis, #sm80-warp-layout .wf-lane-label { fill: var(--muted-foreground); }
+  #sm80-warp-layout .wf-active-label { fill: var(--foreground); font-weight: 500; }
+  #sm80-warp-layout .wf-gridline { stroke: var(--border); }
+  #sm80-warp-layout .wf-tile-edge { stroke: color-mix(in srgb, var(--muted-foreground) 65%, var(--border)); }
+  #sm80-warp-layout .wf-address-line { fill: none; stroke: var(--viz-series-2); stroke-width: 2; stroke-dasharray: 4 2; }
+  #sm80-warp-layout .wf-operand { min-height: 2.8em; overflow-wrap: anywhere; }
+  #sm80-warp-layout .wf-registers { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: .6em; }
+  #sm80-warp-layout .wf-registers dd { margin: 0; }
+  #sm80-warp-layout .wf-registers dt, #sm80-warp-layout .wf-registers dd { padding-block: .15em; }
+  #sm80-warp-layout .wf-registers dt { font-weight: 500; }
+  #sm80-warp-layout .wf-key { margin-block-start: var(--font-size-base); }
+
+  @media (max-width: 615px) {
+    #sm80-warp-layout .wf-equation { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #sm80-warp-layout .wf-a { grid-column: 1 / -1; max-inline-size: 26rem; }
+  }
+</style>
+
+<script>
+(() => {
+  const root = document.getElementById('sm80-warp-layout');
+  const laneLabel = root.querySelector('[data-lane]');
+  const status = root.querySelector('[data-status]');
+  const ns = 'http://www.w3.org/2000/svg';
+  const stride = 64;
+  const rows = 16;
+
+  const tiles = {
+    A: { width: 16, names: ['a0', 'a1', 'a2', 'a3'], starts: [[0,0], [8,0], [0,8], [8,8]] },
+    B: { width: 8, names: ['b0', 'b1'], starts: [[0,0], [8,0]] },
+    D: { width: 8, names: ['d0', 'd1', 'd2', 'd3'] },
+  };
+
+  function describeLane(lane) {
+    const group = Math.floor(lane / 4);
+    const pair = 2 * (lane % 4);
+    const aAddr = [lane % 16, 8 * Math.floor(lane / 16)];
+    const bAddr = [8 * Math.floor(lane / 8), lane % 8]; // logical (k, n)
+    return {
+      lane,
+      addresses: {
+        A: { cell: aAddr, used: true, offset: aAddr[0] * stride + aAddr[1] },
+        B: { cell: bAddr, used: lane < 16, offset: bAddr[1] * stride + bAddr[0] },
+      },
+      fragments: {
+        A: tiles.A.starts.map(([row, col]) => [[row + group, col + pair], [row + group, col + pair + 1]]),
+        B: tiles.B.starts.map(([row, col]) => [[row + pair, col + group], [row + pair + 1, col + group]]),
+        D: [[group, pair], [group, pair + 1], [group + 8, pair], [group + 8, pair + 1]].map(cell => [cell]),
+      },
+    };
+  }
+
+  const panels = Object.fromEntries(Object.keys(tiles).map(key => {
+    const panel = root.querySelector('[data-panel="' + key + '"]');
+    return [key, {
+      chart: panel.querySelector('[data-matrix]'),
+      address: panel.querySelector('[data-address]'),
+      registers: panel.querySelector('[data-registers]'),
+    }];
+  }));
+
+  function svgNode(parent, tag, attrs, value) {
+    const node = document.createElementNS(ns, tag);
+    for (const [name, property] of Object.entries(attrs)) node.setAttribute(name, String(property));
+    if (value !== undefined) node.textContent = String(value);
+    parent.append(node);
+    return node;
+  }
+
+  function ownerOf(key, row, col) {
+    return key === 'B'
+      ? 4 * col + Math.floor((row % 8) / 2)
+      : 4 * (row % 8) + Math.floor((col % 8) / 2);
+  }
+
+  function draw(key) {
+    const panel = panels[key];
+    const width = Math.floor(panel.chart.getBoundingClientRect().width);
+    if (width < 40) return;
+    const columns = tiles[key].width;
+    const left = 20;
+    const top = 21;
+    const cellWidth = (width - left - 1) / columns;
+    const cellHeight = 16;
+    const bottom = top + rows * cellHeight;
+    const right = left + columns * cellWidth;
+    const x = col => left + col * cellWidth;
+    const y = row => top + row * cellHeight;
+    const isB = key === 'B';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + (bottom + 2));
+    svg.setAttribute('height', String(bottom + 2));
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', key + ' fragment。格内数字是元素所属 lane，指向或轻触格子可查看。');
+    svg.classList.add('text-small', 'tabular-nums');
+
+    svgNode(svg, 'rect', { x: left, y: top, width: right - left, height: bottom - top,
+      fill: 'color-mix(in srgb, var(--muted) 45%, transparent)' });
+
+    const fillLayer = svgNode(svg, 'g', { 'pointer-events': 'none' });
+
+    for (let r = 0; r <= rows; r++) {
+      const major = r === 0 || r === 8 || r === rows;
+      if (!isB || r % 2 === 0) {
+        svgNode(svg, 'line', { x1: left, y1: y(r), x2: right, y2: y(r),
+          class: major ? 'wf-tile-edge' : 'wf-gridline', 'stroke-width': major ? 1.25 : 0.7 });
+      }
+      if (r < rows) svgNode(svg, 'text', { x: 8, y: y(r + .5), class: 'wf-axis' }, r);
+    }
+    for (let c = 0; c <= columns; c++) {
+      const major = c === 0 || c === columns || (key === 'A' && c === 8);
+      if (isB || c % 2 === 0) {
+        svgNode(svg, 'line', { x1: x(c), y1: top, x2: x(c), y2: bottom,
+          class: major ? 'wf-tile-edge' : 'wf-gridline', 'stroke-width': major ? 1.25 : 0.7 });
+      }
+      if (c < columns && (cellWidth >= 19 || c % 2 === 0)) {
+        svgNode(svg, 'text', { x: x(c + .5), y: 8, class: 'wf-axis' }, c);
+      }
+    }
+
+    const ownerLabels = Array.from({ length: 32 }, () => []);
+    for (let r = 0; r < rows; r += isB ? 2 : 1) {
+      for (let c = 0; c < columns; c += isB ? 1 : 2) {
+        const owner = ownerOf(key, r, c);
+        ownerLabels[owner].push(svgNode(svg, 'text', {
+          x: x(c + (isB ? .5 : 1)), y: y(r + (isB ? 1 : .5)),
+          class: 'wf-lane-label',
+        }, owner));
+      }
+    }
+
+    const markLayer = svgNode(svg, 'g', { 'pointer-events': 'none' });
+    const hit = svgNode(svg, 'rect', {
+      x: left, y: top, width: right - left, height: bottom - top,
+      fill: 'transparent', 'pointer-events': 'all', class: 'cursor-interaction',
+    });
+    function inspect(event, announce) {
+      const bounds = hit.getBoundingClientRect();
+      const row = Math.floor((event.clientY - bounds.top) * rows / bounds.height);
+      const col = Math.floor((event.clientX - bounds.left) * columns / bounds.width);
+      if (!Number.isInteger(row) || !Number.isInteger(col) ||
+          row < 0 || row >= rows || col < 0 || col >= columns) return;
+      select(ownerOf(key, row, col), announce);
+    }
+    hit.addEventListener('pointermove', event => {
+      if (event.pointerType !== 'touch') inspect(event, false);
+    });
+    hit.addEventListener('click', event => inspect(event, true));
+    panel.frame = { x, y, cellWidth, cellHeight, ownerLabels, fillLayer, markLayer, lane: null };
+    panel.chart.replaceChildren(svg);
+    highlight(key, current);
+  }
+
+  function highlight(key, state) {
+    const frame = panels[key].frame;
+    if (!frame || frame.lane === state.lane) return;
+    const { x, y, cellWidth, cellHeight, ownerLabels, fillLayer, markLayer } = frame;
+    const isB = key === 'B';
+    if (frame.lane !== null) {
+      for (const label of ownerLabels[frame.lane]) label.removeAttribute('visibility');
+    }
+    frame.lane = state.lane;
+    for (const label of ownerLabels[state.lane]) label.setAttribute('visibility', 'hidden');
+    fillLayer.replaceChildren();
+    markLayer.replaceChildren();
+
+    state.fragments[key].forEach((points, j) => {
+      const [row, col] = points[0];
+      svgNode(fillLayer, 'rect', {
+        x: x(col), y: y(row),
+        width: cellWidth * (key === 'A' ? 2 : 1),
+        height: cellHeight * (isB ? 2 : 1),
+        fill: 'color-mix(in srgb, var(--viz-series-1) 34%, transparent)',
+      });
+      svgNode(markLayer, 'text', {
+        x: x(col + (key === 'A' ? 1 : .5)), y: y(row + (isB ? 1 : .5)),
+        class: 'wf-active-label',
+      }, tiles[key].names[j]);
+    });
+
+    const address = state.addresses[key];
+    if (address?.used) {
+      const [row, col] = address.cell;
+      svgNode(markLayer, 'rect', {
+        x: x(col) + 1, y: y(row) + 1,
+        width: cellWidth * (isB ? 1 : 8) - 2,
+        height: cellHeight * (isB ? 8 : 1) - 2,
+        class: 'wf-address-line',
+      });
+    }
+  }
+
+  function addCode(parent, text) {
+    const code = document.createElement('code');
+    code.textContent = text;
+    parent.append(code);
+  }
+
+  function updateDetails(key, state) {
+    const panel = panels[key];
+    const address = state.addresses[key];
+    if (address) {
+      const [row, col] = address.cell;
+      panel.address.replaceChildren();
+      addCode(panel.address, 'cvta_shared(' + key + '0 + ' + address.offset + ')');
+      panel.address.append(document.createElement('br'), address.used
+        ? '行首 ' + key + '[' + row + ',' + col + ']'
+        : 'lane ≥ 16 · .x2 忽略此地址');
+    }
+    panel.registers.replaceChildren();
+    state.fragments[key].forEach((points, j) => {
+      const term = document.createElement('dt');
+      const description = document.createElement('dd');
+      addCode(term, tiles[key].names[j]);
+      addCode(description, points.map(([row, col]) => '[' + row + ',' + col + ']').join(' · '));
+      panel.registers.append(term, description);
+    });
+  }
+
+  let current;
+  function select(lane, announce = false) {
+    if (current?.lane !== lane) {
+      current = describeLane(lane);
+      laneLabel.textContent = 'Lane ' + lane;
+      for (const key of Object.keys(panels)) {
+        updateDetails(key, current);
+        highlight(key, current);
+      }
+    }
+    if (announce) {
+      status.textContent = 'Lane ' + lane + '。' +
+        (current.addresses.B.used ? 'A 和 B 各贡献一个行首地址。' : 'B 的地址被忽略，仍接收两个 B 寄存器。');
+    }
+  }
+
+  select(9);
+  for (const key of Object.keys(panels)) draw(key);
+
+  const previousWidths = new Map();
+  const observer = new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const width = Math.floor(entry.contentRect.width);
+      if (width === previousWidths.get(entry.target)) continue;
+      previousWidths.set(entry.target, width);
+      const key = Object.keys(panels).find(name => panels[name].chart === entry.target);
+      if (key) draw(key);
+    }
+  });
+  for (const { chart } of Object.values(panels)) observer.observe(chart);
+})();
+</script>
+</body>
+</html>

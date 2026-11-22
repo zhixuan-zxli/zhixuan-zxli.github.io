@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+	<channel>
+		<title>GPU on Zhixuan&#39;s Blog</title>
+		<link>http://localhost:1313/tags/gpu/</link>
+		<description>Recent content in GPU on Zhixuan&#39;s Blog</description>
+		<generator>Hugo</generator>
+		<language>zh</language>
+		
+		
+		
+		
+			<lastBuildDate>Sun, 08 Nov 2026 00:00:00 +0000</lastBuildDate>
+		
+			<atom:link href="http://localhost:1313/tags/gpu/index.xml" rel="self" type="application/rss+xml" />
+			<item>
+				<title>CUDA Matmul</title>
+				<link>http://localhost:1313/llm/matmul/</link>
+				<pubDate>Sun, 08 Nov 2026 00:00:00 +0000</pubDate>
+				<guid>http://localhost:1313/llm/matmul/</guid>
+				<description>&lt;p&gt;本文参考 &lt;a href=&#34;https://github.com/gau-nernst/learn-cuda&#34;&gt;gau-nernst/learn-cuda&lt;/a&gt;。&lt;/p&gt;&#xA;&lt;p&gt;封面图来自 &lt;a href=&#34;https://docs.nvidia.com/cutlass/4.7.0/media/docs/cpp/efficient_gemm.html#hierarchical-structure&#34;&gt;NVIDIA CUTLASS 4.7 文档的 GEMM 分层图&lt;/a&gt;。&lt;a href=&#34;http://localhost:1313/llm/matmul/gemm-hierarchy-with-epilogue.png&#34;&gt;查看原图&lt;/a&gt;。&lt;/p&gt;&#xA;&lt;h2 id=&#34;1-sm80-ampere&#34;&gt;1. SM80 (Ampere)&lt;/h2&gt;&#xA;&lt;p&gt;一个 block 负责 &lt;code&gt;128 × 128&lt;/code&gt; 的输出块，四个 warp 各负责其中一个 &lt;code&gt;64 × 64&lt;/code&gt; 子块。每轮 &lt;code&gt;block_k&lt;/code&gt; 搬入 64 个 K 元素，内层 &lt;code&gt;k&lt;/code&gt; 循环每次取其中 16 个做 MMA。&lt;/p&gt;&#xA;&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-text&#34; data-lang=&#34;text&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;acc[4][8][4] = 0                         // 每个 lane 的 FP32 累加值&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;for block_k = 0, 64, 128, ...:&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    整个 block 搬 A[128×64] 和 B[64×128] 到 shared&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    __syncthreads()                       // 所有 warp 都能读到本轮数据&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    for k = 0, 16, 32, 48:&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        for n = 0…7:&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;            B_reg[n] = ldmatrix_x2(...)  // 先装好 8 份 B&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;        for m = 0…3:&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;            A_reg = ldmatrix_x4(...)     // 当前这一份 A&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;            for n = 0…7:&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;                acc[m][n] += MMA(A_reg, B_reg[n])&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;    __syncthreads()                       // 所有 warp 读完，下一轮可以覆盖 shared&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;&#xA;&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;遍历 m、n，把 acc 转成 BF16，写回 C&#xA;&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;p&gt;在下面的交互示意图中，悬停或点按 A、B 或 D 的格子，可以查看持有该元素的 lane、它提供的 shared memory 地址，以及对应的寄存器数据。&lt;/p&gt;</description>
+			</item>
+	</channel>
+</rss>
