@@ -33,9 +33,9 @@
 &lt;/ul&gt;
 &lt;h3 id=&#34;others&#34;&gt;Others&lt;/h3&gt;
 &lt;ul&gt;
-&lt;li&gt;&lt;a href=&#34;https://lilianweng.github.io/posts/2026-06-24-scaling-laws/&#34;&gt;Lil&amp;rsquo;Log: Scaling Laws, Carefully&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;&lt;a href=&#34;https://lilianweng.github.io/posts/2026-06-24-scaling-laws/&#34;&gt;Lil&amp;rsquo;Log: Scaling Laws, Carefully&lt;/a&gt; ✅&lt;/li&gt;
 &lt;li&gt;&lt;a href=&#34;https://thinkingmachines.ai/blog/on-policy-distillation&#34;&gt;On-Policy Distillation&lt;/a&gt; ✅&lt;/li&gt;
-&lt;li&gt;mini-sglang&lt;/li&gt;
+&lt;li&gt;mini-sglang ✅&lt;/li&gt;
 &lt;/ul&gt;
 &lt;h3 id=&#34;vllm&#34;&gt;vLLM&lt;/h3&gt;
 &lt;ul&gt;
@@ -2045,7 +2045,7 @@ kernels that connect request state to model inputs and outputs.&lt;/li&gt;
     
     
         <item>
-        <title>DeepInfer 调研</title>
+        <title>DeepInfer</title>
         <link>https://zhixuan-zxli.github.io/llm/deepinfer/</link>
         <pubDate>Wed, 28 Oct 2026 00:00:00 +0000</pubDate>
         
