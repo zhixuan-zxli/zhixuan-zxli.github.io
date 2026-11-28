@@ -226,25 +226,34 @@
                     <p>本文参考 <a href="https://github.com/gau-nernst/learn-cuda">gau-nernst/learn-cuda</a>。</p>
 <p>封面图来自 <a href="https://docs.nvidia.com/cutlass/4.7.0/media/docs/cpp/efficient_gemm.html#hierarchical-structure">NVIDIA CUTLASS 4.7 文档的 GEMM 分层图</a>。</p>
 <h2 id="1-sm80-ampere">1. SM80 (Ampere)</h2>
-<p>一个 block 负责 <code>128 × 128</code> 的输出块，四个 warp 各负责其中一个 <code>64 × 64</code> 子块。每轮 <code>block_k</code> 搬入 64 个 K 元素，内层 <code>k</code> 循环每次取其中 16 个做 MMA。</p>
-<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>acc[4][8][4] = 0                         // 每个 lane 的 FP32 累加值
+<ul>
+<li>一个 block (<code>BLOCK_SIZE=128</code>) 负责 <code>128 × 128</code> 的输出块</li>
+<li>四个 warp 各负责其中一个 <code>64 × 64</code> 子块</li>
+<li>每轮 <code>block_k</code> 搬入 <code>BLOCK_K=64</code> 个 K 元素</li>
+<li>内层 <code>k</code> 循环每次取其中 <code>MMA_K=16</code> 个做 MMA</li>
+</ul>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>def matmul_v1_kernel():
 </span></span><span style="display:flex;"><span>
-</span></span><span style="display:flex;"><span>for block_k = 0, 64, 128, ...:
-</span></span><span style="display:flex;"><span>    整个 block 搬 A[128×64] 和 B[64×128] 到 shared
-</span></span><span style="display:flex;"><span>    __syncthreads()                       // 所有 warp 都能读到本轮数据
+</span></span><span style="display:flex;"><span>    // NUM_MMA_M=4, NUM_MMA_N=8
+</span></span><span style="display:flex;"><span>    acc[4][8][4] = 0                         // 每个 lane 的 FP32 累加值
 </span></span><span style="display:flex;"><span>
-</span></span><span style="display:flex;"><span>    for k = 0, 16, 32, 48:
-</span></span><span style="display:flex;"><span>        for n = 0…7:
-</span></span><span style="display:flex;"><span>            B_reg[n] = ldmatrix_x2(...)  // 先装好 8 份 B
+</span></span><span style="display:flex;"><span>    for block_k = 0, 64, 128, ...:
+</span></span><span style="display:flex;"><span>        用 cp.async 搬 A[128×64] 和 B[64×128] 到 shared
+</span></span><span style="display:flex;"><span>        __syncthreads()                       // 所有 warp 都能读到本轮数据
 </span></span><span style="display:flex;"><span>
-</span></span><span style="display:flex;"><span>        for m = 0…3:
-</span></span><span style="display:flex;"><span>            A_reg = ldmatrix_x4(...)     // 当前这一份 A
-</span></span><span style="display:flex;"><span>            for n = 0…7:
-</span></span><span style="display:flex;"><span>                acc[m][n] += MMA(A_reg, B_reg[n])
+</span></span><span style="display:flex;"><span>        for k = 0, 16, 32, 48:
+</span></span><span style="display:flex;"><span>            for n = 0...7:
+</span></span><span style="display:flex;"><span>                B_reg[n] = ldmatrix_m8n8_x2(...)  // 先装好 8 份 B
 </span></span><span style="display:flex;"><span>
-</span></span><span style="display:flex;"><span>    __syncthreads()                       // 所有 warp 读完，下一轮可以覆盖 shared
+</span></span><span style="display:flex;"><span>            for m = 0...3:
+</span></span><span style="display:flex;"><span>                A_reg = ldmatrix_m8n8_x4(...)     // 当前这一份 A
+</span></span><span style="display:flex;"><span>                for n = 0...7:
+</span></span><span style="display:flex;"><span>                    acc[m][n] += mma_m16n8k16(A_reg, B_reg[n])
 </span></span><span style="display:flex;"><span>
-</span></span><span style="display:flex;"><span>遍历 m、n，把 acc 转成 BF16，写回 C
+</span></span><span style="display:flex;"><span>        __syncthreads()                       // 所有 warp 读完，下一轮可以覆盖 shared
+</span></span><span style="display:flex;"><span>
+</span></span><span style="display:flex;"><span>    for m = 0...3, n = 0...7
+</span></span><span style="display:flex;"><span>        把 acc[m][n] 转成 BF16，写回 C
 </span></span></code></pre></div><p>在下面的交互示意图中，悬停或点按 A、B 或 D 的格子，可以查看持有该元素的 lane、它提供的 shared memory 地址，以及对应的寄存器数据。</p>
 <style>
 .warp-mma-embed { container-type: inline-size; }
@@ -257,7 +266,16 @@
   <iframe src="/llm/matmul/warp-mma-layout-standalone.html" title="SM80 Warp 的 ldmatrix 与 MMA 数据布局" loading="lazy" sandbox="allow-scripts"></iframe>
 </div>
 
-<style>
+<p><code>Swizzle&lt;128&gt;</code></p>
+<ul>
+<li>地址的 bit 2 - bit 6 就是bank号码 (bank 0 - 31)</li>
+<li>在<code>ldmatrix.m8n8</code>的场景下，8列占用4个bank，遍历8列相当于遍历 bit2 - bit 3</li>
+<li>如果一次<code>ldmatrix.n8</code>要用满32 banks，就需要行变量来遍历 bit 4 - bit 6，也就是8行</li>
+</ul>
+<pre tabindex="0"><code>[ bit9…bit7 ] [ bit6…bit4 ] [ bit3 bit2 ] [ bit1 bit0 ]
+  行号低3位     16B块位置      块内32位字号    字内字节
+              └── bank编号 bit6…bit2 ───┘
+</code></pre><style>
 .post .post-head-wrapper[style*="gemm-hierarchy-with-epilogue.png"] {
     background-color: #fff;
     background-position: center top;
