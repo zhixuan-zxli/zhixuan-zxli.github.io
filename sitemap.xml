@@ -9,6 +9,27 @@
     <loc>https://zhixuan-zxli.github.io/life/reading_2026/</loc>
     <lastmod>2026-06-28T00:00:00+00:00</lastmod>
   </url><url>
+    <loc>https://zhixuan-zxli.github.io/llm/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://zhixuan-zxli.github.io/tags/qwen/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://zhixuan-zxli.github.io/llm/qwen38-flash-next-qsa/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://zhixuan-zxli.github.io/tags/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://zhixuan-zxli.github.io/tags/vllm/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://zhixuan-zxli.github.io/tags/%E6%8E%A8%E7%90%86/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
+    <loc>https://zhixuan-zxli.github.io/</loc>
+    <lastmod>2026-12-20T00:00:00+00:00</lastmod>
+  </url><url>
     <loc>https://zhixuan-zxli.github.io/tags/cuda/</loc>
     <lastmod>2026-11-28T00:00:00+00:00</lastmod>
   </url><url>
@@ -18,19 +39,7 @@
     <loc>https://zhixuan-zxli.github.io/tags/gpu/</loc>
     <lastmod>2026-11-28T00:00:00+00:00</lastmod>
   </url><url>
-    <loc>https://zhixuan-zxli.github.io/llm/</loc>
-    <lastmod>2026-11-28T00:00:00+00:00</lastmod>
-  </url><url>
-    <loc>https://zhixuan-zxli.github.io/tags/</loc>
-    <lastmod>2026-11-28T00:00:00+00:00</lastmod>
-  </url><url>
-    <loc>https://zhixuan-zxli.github.io/</loc>
-    <lastmod>2026-11-28T00:00:00+00:00</lastmod>
-  </url><url>
     <loc>https://zhixuan-zxli.github.io/llm/speculators_v2_walkthrough/</loc>
-    <lastmod>2026-11-22T00:00:00+00:00</lastmod>
-  </url><url>
-    <loc>https://zhixuan-zxli.github.io/tags/vllm/</loc>
     <lastmod>2026-11-22T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://zhixuan-zxli.github.io/llm/model_runner_v2_walkthrough/</loc>
@@ -42,13 +51,7 @@
     <loc>https://zhixuan-zxli.github.io/llm/dsv41-fused-operators/</loc>
     <lastmod>2026-10-29T00:00:00+00:00</lastmod>
   </url><url>
-    <loc>https://zhixuan-zxli.github.io/tags/qwen/</loc>
-    <lastmod>2026-10-29T00:00:00+00:00</lastmod>
-  </url><url>
     <loc>https://zhixuan-zxli.github.io/llm/qwen35-v020-mtp-apc/</loc>
-    <lastmod>2026-10-29T00:00:00+00:00</lastmod>
-  </url><url>
-    <loc>https://zhixuan-zxli.github.io/tags/%E6%8E%A8%E7%90%86/</loc>
     <lastmod>2026-10-29T00:00:00+00:00</lastmod>
   </url><url>
     <loc>https://zhixuan-zxli.github.io/llm/deepinfer/</loc>

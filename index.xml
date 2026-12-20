@@ -6,7 +6,7 @@
     <description>Recent content in 至轩的博客 on Zhixuan&#39;s Blog</description>
     <generator>Hugo -- gohugo.io</generator>
     <language>zh</language>
-    <lastBuildDate>Sat, 28 Nov 2026 00:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sun, 20 Dec 2026 00:00:00 +0000</lastBuildDate>
     
         <atom:link href="https://zhixuan-zxli.github.io/index.xml" rel="self" type="application/rss+xml" />
     
@@ -84,12 +84,213 @@
 &lt;li&gt;&lt;em&gt;小王子&lt;/em&gt; ✅&lt;/li&gt;
 &lt;li&gt;&lt;em&gt;撒哈拉的故事&lt;/em&gt;，三毛&lt;/li&gt;
 &lt;/ul&gt;
+&lt;h3 id=&#34;9月&#34;&gt;9月&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;em&gt;重启人生&lt;/em&gt;&lt;/li&gt;
+&lt;/ul&gt;
 &lt;h3 id=&#34;11月&#34;&gt;11月&lt;/h3&gt;
 &lt;ul&gt;
 &lt;li&gt;&lt;em&gt;非自然死亡&lt;/em&gt;&lt;/li&gt;
 &lt;li&gt;&lt;em&gt;四重奏&lt;/em&gt;&lt;/li&gt;
 &lt;/ul&gt;
+&lt;h3 id=&#34;12月&#34;&gt;12月&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;em&gt;First Love&lt;/em&gt;&lt;/li&gt;
+&lt;/ul&gt;
 - https://zhixuan-zxli.github.io/life/reading_2026/ - </description>
+        </item>
+    
+    
+    
+        <item>
+        <title>Qwen 4</title>
+        <link>https://zhixuan-zxli.github.io/llm/qwen38-flash-next-qsa/</link>
+        <pubDate>Sun, 20 Dec 2026 00:00:00 +0000</pubDate>
+        
+        <guid>https://zhixuan-zxli.github.io/llm/qwen38-flash-next-qsa/</guid>
+        <description>Zhixuan&#39;s Blog https://zhixuan-zxli.github.io/llm/qwen38-flash-next-qsa/ -&lt;p&gt;&lt;img src=&#34;https://zhixuan-zxli.github.io/llm/qwen38-flash-next-qsa/images/QSA.drawio.svg&#34; alt=&#34;Qwen Sparse Attention 架构图&#34;&gt;&lt;/p&gt;
+&lt;h2 id=&#34;gated-residual&#34;&gt;Gated Residual&lt;/h2&gt;
+&lt;p&gt;沿用论文 §2.2 式 (30)–(34) 的记号。$n_r$ 为残差路数，$d$ 为每路宽度，$r$ 为低秩维度。下式按单个 token 写，代码将残差存为 &lt;code&gt;[T, n_r*d]&lt;/code&gt;，其中 $T$ 为 token 数。&lt;/p&gt;
+&lt;h3 id=&#34;mixr&#34;&gt;mix(R)&lt;/h3&gt;
+$$
+\widehat{\mathbf R}_i = \operatorname{RMSNorm}(\mathbf R_i;\boldsymbol\gamma_i), \quad i=1,\ldots,n_r,\\
+\mathbf G = \operatorname{unvec}\!\left[\sigma\!\left(\mathbf W_u
+\operatorname{SiLU}\!\left(\frac{1}{n_r}\mathbf W_d\operatorname{vec}(\widehat{\mathbf R})\right)\right)\right]
+\in\mathbb R^{n_r\times d},\quad
+\mathbf W_d\in\mathbb R^{r\times(n_r d)},\quad
+\mathbf W_u\in\mathbb R^{(n_r d)\times r},\\
+\mathbf x = \frac{1}{n_r}\sum_{i=1}^{n_r}\mathbf G_i\odot\widehat{\mathbf R}_i, \\
+\boldsymbol\ell = W_w \operatorname{vec}(\widehat{\mathbf R}), \qquad W_w\in\mathbb R^{n_r\times(n_r d)}, \\
+\operatorname{mix}(\mathbf R)=(\mathbf R,\mathbf x,\boldsymbol\ell).
+$$&lt;p&gt;$\boldsymbol\ell$ 是代码返回的注入 logits。最终 mixer 此项返回 &lt;code&gt;None&lt;/code&gt;。&lt;/p&gt;
+&lt;h3 id=&#34;combiner-y-injection&#34;&gt;combine(R, y, injection)&lt;/h3&gt;
+$$
+\mathbf y=\mathcal F(\mathbf x),\qquad
+\mathbf s=2\sigma\!\left(\frac{\boldsymbol\ell}{n_r}\right)
+=2\sigma\!\left(\frac{1}{n_r}\mathbf W_w\operatorname{vec}(\widehat{\mathbf R})\right), \\
+\mathbf R&#39;_i=\mathbf R_i+s_i\mathbf y.
+$$&lt;p&gt;&lt;code&gt;injection=None&lt;/code&gt; 时取 $s_i=1$。&lt;/p&gt;
+&lt;h3 id=&#34;combine_and_mixr-y_prev-injection_prev&#34;&gt;combine_and_mix(R, y_prev, injection_prev)&lt;/h3&gt;
+$$
+\mathbf R&#39;=\operatorname{combine}(\mathbf R,\mathbf y_{\mathrm{prev}},\boldsymbol\ell_{\mathrm{prev}}),\qquad
+(\mathbf R&#39;,\mathbf x_{\mathrm{next}},\boldsymbol\ell_{\mathrm{next}})
+=\operatorname{mix}_{\mathrm{next}}(\mathbf R&#39;).
+$$&lt;p&gt;&lt;code&gt;hc_combine_norm&lt;/code&gt; 融合回加与下一子层的 RMSNorm。&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;算子&lt;/th&gt;
+					&lt;th&gt;Launch grid&lt;/th&gt;
+					&lt;th&gt;每个 program 的工作&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;grouped_gemma_rmsnorm&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$(Tn_r,)$&lt;/td&gt;
+					&lt;td&gt;一个 token 的一路。读取完整 $d$ 维，独立求 RMS，乘增益 $\boldsymbol\gamma_i$（Gemma 实现为 $1+\mathbf w_i$）。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;hc_silu&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$(T,)$&lt;/td&gt;
+					&lt;td&gt;一个 token 的 $r$ 维向量。逐元素除以 $n_r$，再做 SiLU。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;hc_gate_mix&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$(T,\lceil d/512\rceil)$&lt;/td&gt;
+					&lt;td&gt;一个 token 的一段 512 维输出。遍历 $n_r$ 路，累加门控后的值，再除以 $n_r$。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;hc_combine&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$(T,\lceil d/512\rceil)$&lt;/td&gt;
+					&lt;td&gt;一个 token 的一段 512 维，覆盖所有 $n_r$ 路。将同一段 $\mathbf y$ 按各路权重回加。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;hc_combine_norm&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;$(Tn_r,)$&lt;/td&gt;
+					&lt;td&gt;一个 token 的完整一路。回加后先转回 residual dtype，再跨整路求 RMSNorm，同时写出 $\mathbf R&#39;$ 和归一化结果。&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;h2 id=&#34;qwen-sparse-attentionqsa&#34;&gt;Qwen Sparse Attention（QSA）&lt;/h2&gt;
+&lt;p&gt;数据流是 &lt;strong&gt;压缩 index K → indexer 打分 → 按 query 选组 → 展开 token 位置 → 主 attention&lt;/strong&gt;。indexer 读取压缩 K，主 attention 按选中的位置读取原始 token 的 K/V。&lt;/p&gt;
+&lt;h3 id=&#34;index-k-压缩与写入&#34;&gt;Index K 压缩与写入&lt;/h3&gt;
+&lt;p&gt;这两个 kernel 用于分开的 prepare 路径，grid 都是 &lt;code&gt;(T,)&lt;/code&gt;，其中 &lt;code&gt;T&lt;/code&gt; 是本轮传入的 packed token 行数。实现见 &lt;a href=&#34;https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa.py&#34;&gt;qsa.py&lt;/a&gt;。&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Triton kernel&lt;/th&gt;
+					&lt;th&gt;Launch grid&lt;/th&gt;
+					&lt;th&gt;每个 program 的工作&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_compress_qsa_groups_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(T,)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个 token 行。有效组尾满足 &lt;code&gt;(position + 1) % r == 0&lt;/code&gt;，其中 &lt;code&gt;r&lt;/code&gt; 是压缩比。读取本轮 raw K 和历史 ring 中的组成员，求均值并输出组首位置。非组尾向临时结果写零。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_store_qsa_rows_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(T,)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个输入行。按 &lt;code&gt;slot_mapping&lt;/code&gt; 写入指定的物理页和页内位置，无效 slot 跳过。调用方分别用它写入压缩 K、raw K ring 和可选的 RoPE 位置。&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;组均值经过 RMSNorm 和组首 RoPE 后写入压缩 cache。&lt;/p&gt;
+&lt;h3 id=&#34;indexer-打分top-k-与展开&#34;&gt;Indexer 打分、Top-K 与展开&lt;/h3&gt;
+&lt;p&gt;每个 query 对因果可见的压缩组 $g$ 打分，$a_{t,g}=\sum_h\operatorname{ReLU}(\mathbf q_{t,h}^{\mathsf T}\bar{\mathbf k}_g)$。下表中 &lt;code&gt;B&lt;/code&gt; 是当前 decode 或 prefill 子批的请求数，&lt;code&gt;W&lt;/code&gt; 是 logits 列数，&lt;code&gt;T&lt;/code&gt; 是本次 launch 的 query 行数。实现见 &lt;a href=&#34;https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py&#34;&gt;qsa_indexer.py&lt;/a&gt;。&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Triton kernel&lt;/th&gt;
+					&lt;th&gt;Launch grid&lt;/th&gt;
+					&lt;th&gt;每个 program 的工作&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_qsa_mqa_paged_uniform_kernel&lt;/code&gt;（decode）&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(B, ceil(W/(64*G)))&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个请求的全部 &lt;code&gt;decode_query_len&lt;/code&gt; 个 query token 和全部 index Q heads，以及 &lt;code&gt;G&lt;/code&gt; 个连续 K tile，每个 tile 64 列。&lt;code&gt;W = page_table.shape[1] * k_cache.shape[1]&lt;/code&gt;，&lt;code&gt;G = TILES_PER_PROG&lt;/code&gt;，按 grid 规模取 1、2、4 或 8。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_qsa_mqa_paged_prefill_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(B, ceil(min(T,M)/R), ceil(W/1024))&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个请求在当前 workspace chunk 里的一个 query tile，加最多 16 个连续的 64 列 K tile。&lt;code&gt;M = max_query_len&lt;/code&gt;，&lt;code&gt;R = TILE_R&lt;/code&gt;，FP8 cache 取 32、BF16 取 64。query tile 通过请求与 chunk 的交集定位。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_expand_qsa_indices_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(T, ceil(U/256))&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个 query 的一段 256 列输出。把选中组号 &lt;code&gt;g&lt;/code&gt; 展开成 &lt;code&gt;g*r + offset&lt;/code&gt;，再拼上当前尚未闭合组的 causal tail。&lt;code&gt;U = token_topk + r - 1&lt;/code&gt;，由列 tile 0 另写最后一列有效索引数。&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;Decode 分档。&lt;/strong&gt; 令 &lt;code&gt;P = B * ceil(W/64)&lt;/code&gt;。当 &lt;code&gt;P &amp;lt; 16384&lt;/code&gt;、&lt;code&gt;P &amp;lt; 32768&lt;/code&gt;、&lt;code&gt;P &amp;lt; 131072&lt;/code&gt; 或更大时，&lt;code&gt;G&lt;/code&gt; 依次取 1、2、4、8。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;可见性。&lt;/strong&gt; 打分 program 超出请求的 query 范围或当前 query tile 的最大 &lt;code&gt;visible_blocks&lt;/code&gt; 时提前退出。写 logits 时再按每个 query 的 &lt;code&gt;visible_blocks&lt;/code&gt; 做 mask。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Prefill workspace。&lt;/strong&gt; &lt;code&gt;W&lt;/code&gt; 取 &lt;code&gt;ceil(max_seq_len/r)&lt;/code&gt; 向上对齐到 64 并受页表容量限制。外层按显存预算切 packed query 行，每个 chunk 都沿用全部 prefill 请求的 &lt;code&gt;B&lt;/code&gt;。每个 query 的可见 K 都在同一批 logits 中。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;Top-K。&lt;/strong&gt; 打分后调用 CUDA &lt;code&gt;cooperative_topk&lt;/code&gt; 或 &lt;code&gt;persistent_topk&lt;/code&gt;，每个 query 在可见 logits 列中选 &lt;code&gt;token_topk // r&lt;/code&gt; 个组。展开时，query 位置为 &lt;code&gt;p&lt;/code&gt; 的尾部从 &lt;code&gt;((p + 1) // r) * r&lt;/code&gt; 开始，长度为 &lt;code&gt;(p + 1) % r&lt;/code&gt;。索引空位用 &lt;code&gt;-1&lt;/code&gt; 填充。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3 id=&#34;主-sparse-gqa&#34;&gt;主 Sparse GQA&lt;/h3&gt;
+&lt;p&gt;&lt;code&gt;T&lt;/code&gt; 是 query 行数，&lt;code&gt;Hkv&lt;/code&gt;、&lt;code&gt;Hq&lt;/code&gt; 是当前 TP rank 的 KV 和 Q head 数，&lt;code&gt;S = num_splits&lt;/code&gt;。实现见 &lt;a href=&#34;https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa.py&#34;&gt;qsa.py&lt;/a&gt;。&lt;/p&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;Triton kernel&lt;/th&gt;
+					&lt;th&gt;Launch grid&lt;/th&gt;
+					&lt;th&gt;每个 program 的工作&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_qsa_sparse_paged_gqa_splitk_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(T, Hkv, S)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个 query、一个 KV head 对应的 &lt;code&gt;Hq/Hkv&lt;/code&gt; 个 Q heads、一个 split。通过页表读取选中的原始 K/V，做 online softmax 和加权求和。split &lt;code&gt;s&lt;/code&gt; 处理 tile &lt;code&gt;s, s+S, …&lt;/code&gt;，每个 tile 有 &lt;code&gt;BLOCK_N&lt;/code&gt; 个选中位置。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;_qsa_merge_splitk_kernel&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;(T, Hq)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;一个 query 的一个 Q head。按各 split 的 log-sum-exp 重加权并合并结果，再乘 sigmoid 输出 gate。仅在 &lt;code&gt;S &amp;gt; 1&lt;/code&gt; 时启动。&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;&lt;code&gt;_select_config()&lt;/code&gt; 按 GPU、cache dtype 和 &lt;code&gt;T * Hkv&lt;/code&gt; 选择 &lt;code&gt;BLOCK_N&lt;/code&gt;、目标 splits 和每个 program 的 warp 数。部分大 batch 档位区分 prefill 与 decode。实际 &lt;code&gt;S = min(target_splits, ceil(selection_width / BLOCK_N))&lt;/code&gt;，每行再用最后一列有效计数限制 tile 循环。&lt;code&gt;S=1&lt;/code&gt; 时主 kernel 直接应用输出 gate 并写结果。&lt;/p&gt;
+&lt;h3 id=&#34;融合-prepare&#34;&gt;融合 prepare&lt;/h3&gt;
+&lt;p&gt;&lt;a href=&#34;https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py&#34;&gt;&lt;code&gt;qsa_prepare()&lt;/code&gt;&lt;/a&gt; 在一次 Triton launch 中准备 indexer 的 Q 和 K，也准备主 attention 的 Q、gate 和 K/V cache。index Q 写入 &lt;code&gt;q_out&lt;/code&gt;，主 Q 和 gate 作为 &lt;code&gt;(main_q_out, main_gate_out)&lt;/code&gt; 返回。打分、Top-K 和主 Sparse GQA 随后执行。&lt;/p&gt;
+&lt;p&gt;设 &lt;code&gt;T&lt;/code&gt; 为本轮 token 数，&lt;code&gt;Hi&lt;/code&gt; 为 index Q head 数，&lt;code&gt;Hq&lt;/code&gt;、&lt;code&gt;Hkv&lt;/code&gt; 为当前 TP rank 的主 Q、KV head 数。&lt;code&gt;_qsa_prepare_kernel&lt;/code&gt; 把三类任务排在同一个一维 grid，每个 program 用 1 个 warp。&lt;/p&gt;
+&lt;div class=&#34;highlight&#34;&gt;&lt;pre tabindex=&#34;0&#34; style=&#34;color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;&#34;&gt;&lt;code class=&#34;language-text&#34; data-lang=&#34;text&#34;&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;K = k_work_metadata.shape[0]
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;Q = ceil(T / TILE_T_Q) * ceil(Hi / TILE_H_Q)
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;M = T * (Hq + Hkv)
+&lt;/span&gt;&lt;/span&gt;&lt;span style=&#34;display:flex;&#34;&gt;&lt;span&gt;grid = (K + Q + M,)
+&lt;/span&gt;&lt;/span&gt;&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;&lt;code&gt;program_id(0)&lt;/code&gt; 范围&lt;/th&gt;
+					&lt;th&gt;任务&lt;/th&gt;
+					&lt;th&gt;每个 program 的工作&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;[0, K)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Index K&lt;/td&gt;
+					&lt;td&gt;按 &lt;code&gt;k_work_metadata[pid] = (request, work_in_request)&lt;/code&gt; 找到压缩组。从本轮 raw K 和历史 ring 读组成员，求均值、做 RMSNorm 和组首 RoPE，直接写压缩 K cache。每个请求的第 0 项还把本轮末尾保留的 raw K 和可选的 RoPE 位置写进 ring。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;[K, K+Q)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Index Q&lt;/td&gt;
+					&lt;td&gt;处理一个 &lt;code&gt;TILE_T_Q × TILE_H_Q&lt;/code&gt; 的 token/head tile，各向量做 RMSNorm 和 RoPE 后写 &lt;code&gt;q_out&lt;/code&gt;。&lt;code&gt;TILE_T_Q=2&lt;/code&gt;，&lt;code&gt;TILE_H_Q&lt;/code&gt; 在 &lt;code&gt;T&amp;lt;=4096&lt;/code&gt; 时取 2，否则取 4。&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;[K+Q, K+Q+M)&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;主 Q / KV&lt;/td&gt;
+					&lt;td&gt;一个 token 的一个主 Q head 或 KV head。Q program 做 RMSNorm 和 RoPE，并复制对应的 gate logits。KV program 对 K 做 RMSNorm 和 RoPE，再按 &lt;code&gt;slot_mapping&lt;/code&gt; 把 K 和 V 写入同一槽位。&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;&lt;code&gt;K&lt;/code&gt; 是任务表的容量。每个非空请求生成 &lt;code&gt;max(本轮完成的压缩组数, 1)&lt;/code&gt; 项，即使没有闭合组也要保留一项写 raw K ring。填充项的 &lt;code&gt;request=-1&lt;/code&gt;，program 直接退出。只有首个压缩组可能读取历史 ring，同一个 program 用 &lt;code&gt;tl.debug_barrier()&lt;/code&gt; 把这些读取和之后的 ring 回写隔开。&lt;/p&gt;
+- https://zhixuan-zxli.github.io/llm/qwen38-flash-next-qsa/ - </description>
         </item>
     
     
@@ -149,9 +350,9 @@
 &lt;li&gt;在&lt;code&gt;ldmatrix.m8n8&lt;/code&gt;的场景下，8列占用4个bank，遍历8列相当于遍历 bit2 - bit 3&lt;/li&gt;
 &lt;li&gt;如果一次&lt;code&gt;ldmatrix.n8&lt;/code&gt;要用满32 banks，就需要行变量来遍历 bit 4 - bit 6，也就是8行&lt;/li&gt;
 &lt;/ul&gt;
-&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;[ bit9…bit7 ] [ bit6…bit4 ] [ bit3 bit2 ] [ bit1 bit0 ]
-  行号低3位     16B块位置      块内32位字号    字内字节
-              └── bank编号 bit6…bit2 ───┘
+&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;[ bit9…bit7 ] [ bit6 ... bit4 ] [ bit3 bit2 ] [ bit1 bit0 ]
+  行号低3位        16B块位置        块内32位字号    字内字节
+              └── bank编号 bit6 ... bit2 ───┘
 &lt;/code&gt;&lt;/pre&gt;&lt;style&gt;
 .post .post-head-wrapper[style*=&#34;gemm-hierarchy-with-epilogue.png&#34;] {
     background-color: #fff;
@@ -4941,170 +5142,6 @@ html&amp;gt;body{padding:0}&amp;lt;/style&amp;gt;
 
 
 - https://zhixuan-zxli.github.io/llm/dsv41_kv/ - </description>
-        </item>
-    
-    
-    
-        <item>
-        <title>MoE流程总结（Routing/DispatchCombine）</title>
-        <link>https://zhixuan-zxli.github.io/llm/moe/</link>
-        <pubDate>Tue, 08 Sep 2026 00:00:00 +0000</pubDate>
-        
-        <guid>https://zhixuan-zxli.github.io/llm/moe/</guid>
-        <description>Zhixuan&#39;s Blog https://zhixuan-zxli.github.io/llm/moe/ -&lt;h2 id=&#34;_forward_allgather&#34;&gt;&lt;code&gt;_forward_allgather&lt;/code&gt;&lt;/h2&gt;
-&lt;p&gt;本文只描述 &lt;code&gt;_is_quant == False&lt;/code&gt; 的 BF16
-&lt;code&gt;AllGather → MoE → ReduceScatter&lt;/code&gt; 路径。&lt;/p&gt;
-&lt;h3 id=&#34;shape-符号&#34;&gt;Shape 符号&lt;/h3&gt;
-&lt;table&gt;
-	&lt;thead&gt;
-			&lt;tr&gt;
-					&lt;th&gt;符号&lt;/th&gt;
-					&lt;th&gt;含义&lt;/th&gt;
-			&lt;/tr&gt;
-	&lt;/thead&gt;
-	&lt;tbody&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;T_local&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;当前 EP rank 输入的 token 数&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;T&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;AllGather 后 routed experts 实际处理的 token 数，&lt;code&gt;T = T_local * ep_size&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;H&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;&lt;code&gt;hidden_size&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;I&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;&lt;code&gt;moe_intermediate_size&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;E&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;routed expert 总数&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;E_local&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;当前 EP rank 持有的 physical expert 数&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;K&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;每个 token 选择的 expert 数，即 &lt;code&gt;top_k&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;M&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;routing 展开后的总行数，&lt;code&gt;M = T * K&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;A&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;当前 EP rank 的有效 expert-token assignment 数，&lt;code&gt;A = sum(expert_tokens) &amp;lt;= M&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-	&lt;/tbody&gt;
-&lt;/table&gt;
-&lt;h3 id=&#34;流程图&#34;&gt;流程图&lt;/h3&gt;
-&lt;pre tabindex=&#34;0&#34;&gt;&lt;code class=&#34;language-mermaid&#34; data-lang=&#34;mermaid&#34;&gt;flowchart TD
-    IN[&amp;#34;输入 hidden_states&amp;lt;br/&amp;gt;BF16 [T_local, H]&amp;lt;br/&amp;gt;Gate 可选用 FP32 副本 [T_local, H]&amp;#34;]
-    IN --&amp;gt; SAVE[&amp;#34;保留 shared_input&amp;lt;br/&amp;gt;BF16 [T_local, H]&amp;#34;]
-    IN --&amp;gt; GATE[&amp;#34;Gate&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; router_logits [T_local, E]&amp;#34;]
-    GATE --&amp;gt; TOPK[&amp;#34;npu_moe_gating_top_k&amp;lt;br/&amp;gt;logits [T_local, E]&amp;lt;br/&amp;gt;-&amp;gt; topk_weights / topk_ids [T_local, K]&amp;#34;]
-
-    TOPK --&amp;gt; AG[&amp;#34;EP AllGather&amp;lt;br/&amp;gt;hidden_states: [T_local, H] -&amp;gt; [T, H]&amp;lt;br/&amp;gt;weights / ids: [T_local, K] -&amp;gt; [T, K]&amp;lt;br/&amp;gt;T = T_local * ep_size&amp;#34;]
-
-    AG --&amp;gt; INIT[&amp;#34;npu_moe_init_routing_v2&amp;lt;br/&amp;gt;输入: hidden_states [T, H], topk_ids [T, K]&amp;lt;br/&amp;gt;输出: sorted_tokens [M, H]&amp;lt;br/&amp;gt;expanded_x_idx [M]&amp;lt;br/&amp;gt;expert_tokens [E_local]&amp;#34;]
-    INIT --&amp;gt; GMM1[&amp;#34;GroupedMatMul 1（gate/up projection）&amp;lt;br/&amp;gt;BF16 [M, H] -&amp;gt; BF16 [M, 2I]&amp;#34;]
-    GMM1 --&amp;gt; ACT[&amp;#34;npu_swiglu&amp;lt;br/&amp;gt;BF16 [M, 2I] -&amp;gt; BF16 [M, I]&amp;#34;]
-    ACT --&amp;gt; GMM2[&amp;#34;GroupedMatMul 2（down projection）&amp;lt;br/&amp;gt;BF16 [M, I] -&amp;gt; BF16 [M, H]&amp;#34;]
-    GMM2 --&amp;gt; FINAL[&amp;#34;npu_moe_finalize_routing&amp;lt;br/&amp;gt;输入: expert rows [M, 1, H]&amp;lt;br/&amp;gt;weights / ids [T, K], index [M]&amp;lt;br/&amp;gt;输出: moe_output [T, H]&amp;#34;]
-
-    FINAL --&amp;gt; RS[&amp;#34;EP ReduceScatter&amp;lt;br/&amp;gt;[T, H] -&amp;gt; [T / ep_size, H]&amp;lt;br/&amp;gt;= routed_output [T_local, H]&amp;#34;]
-
-    SAVE -. &amp;#34;可在 side_stream 上并行&amp;#34; .-&amp;gt; SHARED[&amp;#34;Shared experts&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; shared_output [T_local, H]&amp;#34;]
-    RS --&amp;gt; ADD[&amp;#34;逐元素相加&amp;lt;br/&amp;gt;routed_output + shared_output&amp;#34;]
-    SHARED --&amp;gt; ADD
-    ADD --&amp;gt; OUT[&amp;#34;result [T_local, H]&amp;#34;]
-&lt;/code&gt;&lt;/pre&gt;&lt;h3 id=&#34;关键点&#34;&gt;关键点&lt;/h3&gt;
-&lt;ol&gt;
-&lt;li&gt;Gate 和 TopK 在 AllGather &lt;strong&gt;之前&lt;/strong&gt;执行，所以最初的 &lt;code&gt;router_logits&lt;/code&gt;、&lt;code&gt;topk_weights&lt;/code&gt; 和 &lt;code&gt;topk_ids&lt;/code&gt; 第一维都是 &lt;code&gt;T_local&lt;/code&gt;。&lt;/li&gt;
-&lt;li&gt;Routed 分支先将输入和 routing 信息 AllGather 到 &lt;code&gt;[T, ...]&lt;/code&gt;，完成专家计算后再 ReduceScatter 回 &lt;code&gt;[T_local, H]&lt;/code&gt;。&lt;/li&gt;
-&lt;li&gt;&lt;code&gt;npu_moe_init_routing_v2&lt;/code&gt; 分配 &lt;code&gt;M = T*K&lt;/code&gt; 行，但当前 rank 只计算前 &lt;code&gt;A = sum(expert_tokens)&lt;/code&gt; 个有效行。&lt;code&gt;expert_tokens: [E_local]&lt;/code&gt; 同时表示后续 GroupedMatMul 的每组行数。&lt;/li&gt;
-&lt;li&gt;Shared expert 始终使用未 AllGather 的 &lt;code&gt;shared_input: [T_local, H]&lt;/code&gt;；开启 side stream 时，它可以与 routed expert 路径重叠，汇合前通过 event 同步。&lt;/li&gt;
-&lt;/ol&gt;
-&lt;h2 id=&#34;_forward_dispatch_combinesingle-batch&#34;&gt;&lt;code&gt;_forward_dispatch_combine&lt;/code&gt;（single batch）&lt;/h2&gt;
-&lt;p&gt;本文只描述 &lt;code&gt;_is_quant == False&lt;/code&gt; 且 &lt;code&gt;T_local &amp;lt;= max_batch_size&lt;/code&gt; 的 BF16
-single-batch 路径；当前代码中的 &lt;code&gt;max_batch_size = 128&lt;/code&gt;，不涉及切片和
-&lt;code&gt;torch.cat&lt;/code&gt;。&lt;/p&gt;
-&lt;h3 id=&#34;shape-符号-1&#34;&gt;Shape 符号&lt;/h3&gt;
-&lt;table&gt;
-	&lt;thead&gt;
-			&lt;tr&gt;
-					&lt;th&gt;符号&lt;/th&gt;
-					&lt;th&gt;含义&lt;/th&gt;
-			&lt;/tr&gt;
-	&lt;/thead&gt;
-	&lt;tbody&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;T_local&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;当前 EP rank 输入及最终输出的 token 数，single-batch 下 &lt;code&gt;T_local &amp;lt;= 128&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;H&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;&lt;code&gt;hidden_size&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;I&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;&lt;code&gt;moe_intermediate_size&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;E&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;routed expert 总数&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;E_local&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;当前 EP rank 持有的 physical expert 数&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;K&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;每个 token 选择的 expert 数，即 &lt;code&gt;top_k&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;D&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;Dispatch 在当前 rank 分配的接收缓冲区行数；&lt;code&gt;torch_npu&lt;/code&gt; 文档将其记为 &lt;code&gt;A&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-			&lt;tr&gt;
-					&lt;td&gt;&lt;code&gt;V&lt;/code&gt;&lt;/td&gt;
-					&lt;td&gt;当前 rank 实际收到的有效 expert-token assignment 数，&lt;code&gt;V = sum(expert_tokens) &amp;lt;= D&lt;/code&gt;&lt;/td&gt;
-			&lt;/tr&gt;
-	&lt;/tbody&gt;
-&lt;/table&gt;
-&lt;h3 id=&#34;流程图-1&#34;&gt;流程图&lt;/h3&gt;
-&lt;pre tabindex=&#34;0&#34;&gt;&lt;code class=&#34;language-mermaid&#34; data-lang=&#34;mermaid&#34;&gt;flowchart TD
-    IN[&amp;#34;输入 hidden_states&amp;lt;br/&amp;gt;BF16 [T_local, H]，T_local &amp;lt;= 128&amp;lt;br/&amp;gt;Gate 可选用 FP32 副本 [T_local, H]&amp;#34;]
-    IN --&amp;gt; SAVE[&amp;#34;保留 shared_input&amp;lt;br/&amp;gt;BF16 [T_local, H]&amp;#34;]
-    IN --&amp;gt; GATE[&amp;#34;Gate&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; router_logits [T_local, E]&amp;#34;]
-    GATE --&amp;gt; TOPK[&amp;#34;npu_moe_gating_top_k&amp;lt;br/&amp;gt;logits [T_local, E]&amp;lt;br/&amp;gt;-&amp;gt; topk_weights / topk_ids [T_local, K]&amp;#34;]
-    TOPK --&amp;gt; MASK[&amp;#34;获取可选 x_active_mask&amp;lt;br/&amp;gt;[T_local] 或 [T_local, K]&amp;#34;]
-
-    MASK --&amp;gt; DISPATCH[&amp;#34;npu_moe_distribute_dispatch_v2&amp;lt;br/&amp;gt;输入: x [T_local, H], expert_ids [T_local, K]&amp;lt;br/&amp;gt;quant_mode = 0，执行 EP 通信和 expert 排序&amp;lt;br/&amp;gt;输出: expand_x [D, H]&amp;lt;br/&amp;gt;expand_idx [D * 128]&amp;lt;br/&amp;gt;expert_token_nums [E_local]&amp;lt;br/&amp;gt;ep_recv_counts / tp_recv_counts（一维通信元数据）&amp;#34;]
-    DISPATCH --&amp;gt; COUNTS[&amp;#34;expert_token_nums 转为 INT64&amp;lt;br/&amp;gt;expert_tokens [E_local]&amp;lt;br/&amp;gt;V = sum(expert_tokens)&amp;#34;]
-    COUNTS --&amp;gt; GMM1[&amp;#34;GroupedMatMul 1（gate/up projection）&amp;lt;br/&amp;gt;BF16 [D, H] -&amp;gt; BF16 [D, 2I]&amp;lt;br/&amp;gt;前 V 行为有效 expert rows&amp;#34;]
-    GMM1 --&amp;gt; ACT[&amp;#34;npu_swiglu&amp;lt;br/&amp;gt;BF16 [D, 2I] -&amp;gt; BF16 [D, I]&amp;#34;]
-    ACT --&amp;gt; GMM2[&amp;#34;GroupedMatMul 2（down projection）&amp;lt;br/&amp;gt;BF16 [D, I] -&amp;gt; BF16 [D, H]&amp;#34;]
-    GMM2 --&amp;gt; COMBINE[&amp;#34;npu_moe_distribute_combine_v2&amp;lt;br/&amp;gt;输入: expert output [D, H]&amp;lt;br/&amp;gt;ids / weights [T_local, K]&amp;lt;br/&amp;gt;expand_idx [D * 128] + Dispatch 通信元数据&amp;lt;br/&amp;gt;执行反向 EP 通信、unpermute、加权求和&amp;lt;br/&amp;gt;输出: moe_output [T_local, H]&amp;#34;]
-
-    SAVE -. &amp;#34;可在 side_stream 上并行&amp;#34; .-&amp;gt; SHARED[&amp;#34;Shared experts&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; shared_output [T_local, H]&amp;#34;]
-    COMBINE --&amp;gt; ADD[&amp;#34;逐元素相加&amp;lt;br/&amp;gt;moe_output + shared_output&amp;#34;]
-    SHARED --&amp;gt; ADD
-    ADD --&amp;gt; OUT[&amp;#34;final_output [T_local, H]&amp;#34;]
-&lt;/code&gt;&lt;/pre&gt;&lt;h3 id=&#34;关键点-1&#34;&gt;关键点&lt;/h3&gt;
-&lt;ol&gt;
-&lt;li&gt;Dispatch 前所有 tensor 都保持本地 token 维度：&lt;code&gt;hidden_states: [T_local, H]&lt;/code&gt;，&lt;code&gt;topk_weights/topk_ids: [T_local, K]&lt;/code&gt;。&lt;/li&gt;
-&lt;li&gt;&lt;code&gt;npu_moe_distribute_dispatch_v2&lt;/code&gt; 同时完成跨 EP 通信和按本地 expert 排序。&lt;code&gt;expand_x: [D, H]&lt;/code&gt; 是容量为 &lt;code&gt;D&lt;/code&gt; 的接收缓冲区，实际参与 GMM 的行数由 &lt;code&gt;expert_tokens: [E_local]&lt;/code&gt; 给出，即 &lt;code&gt;V = sum(expert_tokens)&lt;/code&gt;。&lt;/li&gt;
-&lt;li&gt;&lt;code&gt;expand_idx&lt;/code&gt;、&lt;code&gt;ep_recv_counts&lt;/code&gt; 和 &lt;code&gt;tp_recv_counts&lt;/code&gt; 是 Dispatch/Combine 配套使用的通信元数据；业务代码只负责原样传回 Combine，不依赖其具体内容。&lt;/li&gt;
-&lt;li&gt;两次 GroupedMatMul 和 SwiGLU 都保持 Dispatch 缓冲区的第一维 &lt;code&gt;D&lt;/code&gt;；有效的前 &lt;code&gt;V&lt;/code&gt; 行按 &lt;code&gt;expert_tokens&lt;/code&gt; 分组计算。&lt;/li&gt;
-&lt;li&gt;&lt;code&gt;npu_moe_distribute_combine_v2&lt;/code&gt; 沿 Dispatch 路径反向通信，将 &lt;code&gt;[D, H]&lt;/code&gt; 的 expert 输出 unpermute，并使用 &lt;code&gt;[T_local, K]&lt;/code&gt; 的权重合并为 &lt;code&gt;[T_local, H]&lt;/code&gt;。&lt;/li&gt;
-&lt;li&gt;Shared expert 始终处理本地 &lt;code&gt;[T_local, H]&lt;/code&gt;，开启 side stream 时可与整个 &lt;code&gt;gating -&amp;gt; dispatch -&amp;gt; GMM -&amp;gt; combine&lt;/code&gt; 路径重叠。&lt;/li&gt;
-&lt;/ol&gt;
-- https://zhixuan-zxli.github.io/llm/moe/ - </description>
         </item>
     
     

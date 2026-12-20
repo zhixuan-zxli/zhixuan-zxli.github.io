@@ -10,9 +10,30 @@
 		
 		
 		
-			<lastBuildDate>Sat, 28 Nov 2026 00:00:00 +0000</lastBuildDate>
+			<lastBuildDate>Sun, 20 Dec 2026 00:00:00 +0000</lastBuildDate>
 		
 			<atom:link href="https://zhixuan-zxli.github.io/tags/index.xml" rel="self" type="application/rss+xml" />
+			<item>
+				<title>Qwen</title>
+				<link>https://zhixuan-zxli.github.io/tags/qwen/</link>
+				<pubDate>Sun, 20 Dec 2026 00:00:00 +0000</pubDate>
+				<guid>https://zhixuan-zxli.github.io/tags/qwen/</guid>
+				<description></description>
+			</item>
+			<item>
+				<title>VLLM</title>
+				<link>https://zhixuan-zxli.github.io/tags/vllm/</link>
+				<pubDate>Sun, 20 Dec 2026 00:00:00 +0000</pubDate>
+				<guid>https://zhixuan-zxli.github.io/tags/vllm/</guid>
+				<description></description>
+			</item>
+			<item>
+				<title>推理</title>
+				<link>https://zhixuan-zxli.github.io/tags/%E6%8E%A8%E7%90%86/</link>
+				<pubDate>Sun, 20 Dec 2026 00:00:00 +0000</pubDate>
+				<guid>https://zhixuan-zxli.github.io/tags/%E6%8E%A8%E7%90%86/</guid>
+				<description></description>
+			</item>
 			<item>
 				<title>CUDA</title>
 				<link>https://zhixuan-zxli.github.io/tags/cuda/</link>
@@ -28,31 +49,10 @@
 				<description></description>
 			</item>
 			<item>
-				<title>VLLM</title>
-				<link>https://zhixuan-zxli.github.io/tags/vllm/</link>
-				<pubDate>Sun, 22 Nov 2026 00:00:00 +0000</pubDate>
-				<guid>https://zhixuan-zxli.github.io/tags/vllm/</guid>
-				<description></description>
-			</item>
-			<item>
 				<title>DeepSeek</title>
 				<link>https://zhixuan-zxli.github.io/tags/deepseek/</link>
 				<pubDate>Thu, 29 Oct 2026 00:00:00 +0000</pubDate>
 				<guid>https://zhixuan-zxli.github.io/tags/deepseek/</guid>
-				<description></description>
-			</item>
-			<item>
-				<title>Qwen</title>
-				<link>https://zhixuan-zxli.github.io/tags/qwen/</link>
-				<pubDate>Thu, 29 Oct 2026 00:00:00 +0000</pubDate>
-				<guid>https://zhixuan-zxli.github.io/tags/qwen/</guid>
-				<description></description>
-			</item>
-			<item>
-				<title>推理</title>
-				<link>https://zhixuan-zxli.github.io/tags/%E6%8E%A8%E7%90%86/</link>
-				<pubDate>Thu, 29 Oct 2026 00:00:00 +0000</pubDate>
-				<guid>https://zhixuan-zxli.github.io/tags/%E6%8E%A8%E7%90%86/</guid>
 				<description></description>
 			</item>
 			<item>

@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<title>Qwen 4</title>
+
+
+
+
+<meta charset="utf-8">
+<meta name="X-UA-Compatible" content="IE=edge">
+<meta name="google-site-verification" content="">
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=5, user-scalable=5" name="viewport">
+<meta content="telephone=no" name="format-detection">
+<meta name="description" content="">
+<meta name="renderer" content="webkit">
+<meta name="theme-color" content="#ffffff">
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+
+
+
+
+
+    <link type="text/css" rel="stylesheet" href="/vendor/css/bootstrap.min.css">
+
+<link rel="stylesheet" href="/scss/dark-mode.min.6c9b4c2290542df75010d1640eac4339c754ccff3c9b43fc81a23c94e7e12eaf.css" integrity="sha256-bJtMIpBULfdQENFkDqxDOcdUzP88m0P8gaI8lOfhLq8=" media="screen">
+
+
+<link rel="stylesheet"
+          href="https://fonts.googleapis.com/css?family=Material+Icons">
+
+
+
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.13.13/dist/katex.min.css" integrity="sha384-RZU/ijkSsFbcmivfdRBQDtwuwVqK7GMOw6IMvKyeWL2K5UAlyp6WonmB8m7Jd0Hn" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.13.13/dist/katex.min.js" integrity="sha384-pK1WpvzWVBQiP0/GjnvRxV4mOb0oxFuyRxJlk6vVw146n3egcN5C925NCP7a7BY8" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.13.13/dist/contrib/auto-render.min.js" integrity="sha384-vZTG03m+2yp6N6BNi5iM4rW4oIwk5DfcNdFfxkk9ZWpDriOkXX8voJBFrAO7MpVl" crossorigin="anonymous"></script>
+<script>
+    document.addEventListener("DOMContentLoaded", function() {
+        renderMathInElement(document.body, {
+          
+          
+          delimiters: [
+              {left: '$$', right: '$$', display: true},
+              {left: '$', right: '$', display: false},
+              {left: '\\(', right: '\\)', display: false},
+              {left: '\\[', right: '\\]', display: true}
+          ],
+          
+          throwOnError : false
+        });
+    });
+</script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<link rel="stylesheet" href="/css/custom.css">
+
+
+
+
+</head>
+<body>
+    	<div id="app"><div class="single-column-drawer-container" id="drawer"
+     v-bind:class="{ 'single-column-drawer-container-active': isDrawerOpen }">
+    <div class="drawer-content">
+        <div class="drawer-menu">
+            
+            
+            
+                
+                
+                
+                    
+                
+                
+                
+                <a class="a-block drawer-menu-item active" href="/llm">
+                    大模型
+                </a>
+                
+            
+                
+                
+                
+                
+                
+                <a class="a-block drawer-menu-item false" href="/life">
+                    生活随记
+                </a>
+                
+            
+            
+            <div class="toc">
+
+
+	<div class="toc-content">
+	
+		
+		
+		
+		<center>- 目录 -</center>
+		
+		
+		<ul>
+			
+				
+				
+					
+						
+						
+						
+						
+							
+								
+									<ul>
+								
+							
+						
+						
+							<li>
+								<a href="#gated-residual" class="nav-gated-residual">
+									Gated Residual
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+							
+								
+									<ul>
+								
+							
+						
+						
+							<li>
+								<a href="#mixr" class="nav-mixr">
+									mix(R)
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#combiner-y-injection" class="nav-combiner-y-injection">
+									combine(R, y, injection)
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#combine_and_mixr-y_prev-injection_prev" class="nav-combine_and_mixr-y_prev-injection_prev">
+									combine_and_mix(R, y_prev, injection_prev)
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+							
+								</ul>
+							
+						
+						
+						
+							<li>
+								<a href="#qwen-sparse-attentionqsa" class="nav-qwen-sparse-attentionqsa">
+									Qwen Sparse Attention（QSA）
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+							
+								
+									<ul>
+								
+							
+						
+						
+							<li>
+								<a href="#index-k-%e5%8e%8b%e7%bc%a9%e4%b8%8e%e5%86%99%e5%85%a5" class="nav-index-k-压缩与写入">
+									Index K 压缩与写入
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#indexer-%e6%89%93%e5%88%86top-k-%e4%b8%8e%e5%b1%95%e5%bc%80" class="nav-indexer-打分top-k-与展开">
+									Indexer 打分、Top-K 与展开
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#%e4%b8%bb-sparse-gqa" class="nav-主-sparse-gqa">
+									主 Sparse GQA
+								</a>
+							</li>
+						
+						
+					
+				
+			
+				
+				
+					
+						
+						
+						
+						
+						
+							<li>
+								<a href="#%e8%9e%8d%e5%90%88-prepare" class="nav-融合-prepare">
+									融合 prepare
+								</a>
+							</li>
+						
+						
+					
+				
+			
+		</ul>
+	</div>
+
+</div>
+            
+        </div>
+    </div>
+</div>
+<transition name="fade">
+    <div id="drawer-mask" v-bind:class="{ 'single-column-drawer-mask': mounted }" v-if="isDrawerOpen" v-on:click="toggleDrawer"></div>
+</transition>
+<nav id="navBar" class="navbar sticky-top navbar-light single-column-nav-container">
+    <div id="navBackground" class="nav-background"></div>
+    <div class="container container-narrow nav-content">
+        <button id="nav_dropdown_btn" class="nav-dropdown-toggle" type="button" v-on:click="toggleDrawer">
+            <i class="material-icons">
+                menu
+            </i>
+        </button>
+        <a id="navTitle" class="navbar-brand" href="https://zhixuan-zxli.github.io/">
+            Zhixuan&#39;s Blog
+        </a>
+        
+        <button type="button" class="nav-darkmode-toggle" id="darkModeToggleButton2">
+            <i class="material-icons" id="darkModeToggleIcon2">
+                dark_mode
+            </i>
+        </button>
+        
+    </div>
+</nav>
+<div class="single-column-header-container" id="pageHead"
+     v-bind:style="{ transform: 'translateZ(0px) translateY('+.3*scrollY+'px)', opacity: 1-navOpacity }">
+    <a href="https://zhixuan-zxli.github.io/">
+        <div class="single-column-header-title">Zhixuan&#39;s Blog</div>
+        
+
+    </a>
+</div>
+
+            <div id="content">
+                <div id="streamContainer" class="stream-container">
+
+    <div class="post-list-container post-list-container-shadow">
+        <div class="post">
+            
+            
+            
+
+            <div class="post-head-wrapper-text-only"
+                
+            >
+                <div class="post-title">
+                    Qwen 4
+                    
+                    <div class="post-meta">
+                        
+                        <time itemprop="datePublished">
+                            2026-12-20 00:00
+                        </time>
+                        
+
+                        
+
+                        
+                            <i class="material-icons" style="">label</i>
+                            
+                                <a href="/tags/qwen">Qwen</a>
+                                &nbsp;
+                            
+                                <a href="/tags/vllm">vLLM</a>
+                                &nbsp;
+                            
+                                <a href="/tags/%E6%8E%A8%E7%90%86">推理</a>
+                                &nbsp;
+                            
+                        
+                        
+                    </div>
+                </div>
+            </div>
+            
+            <div class="post-body-wrapper">
+                
+                <div class="post-body" v-pre>
+                
+                    <p><img src="/llm/qwen38-flash-next-qsa/images/QSA.drawio.svg" alt="Qwen Sparse Attention 架构图"></p>
+<h2 id="gated-residual">Gated Residual</h2>
+<p>沿用论文 §2.2 式 (30)–(34) 的记号。$n_r$ 为残差路数，$d$ 为每路宽度，$r$ 为低秩维度。下式按单个 token 写，代码将残差存为 <code>[T, n_r*d]</code>，其中 $T$ 为 token 数。</p>
+<h3 id="mixr">mix(R)</h3>
+$$
+\widehat{\mathbf R}_i = \operatorname{RMSNorm}(\mathbf R_i;\boldsymbol\gamma_i), \quad i=1,\ldots,n_r,\\
+\mathbf G = \operatorname{unvec}\!\left[\sigma\!\left(\mathbf W_u
+\operatorname{SiLU}\!\left(\frac{1}{n_r}\mathbf W_d\operatorname{vec}(\widehat{\mathbf R})\right)\right)\right]
+\in\mathbb R^{n_r\times d},\quad
+\mathbf W_d\in\mathbb R^{r\times(n_r d)},\quad
+\mathbf W_u\in\mathbb R^{(n_r d)\times r},\\
+\mathbf x = \frac{1}{n_r}\sum_{i=1}^{n_r}\mathbf G_i\odot\widehat{\mathbf R}_i, \\
+\boldsymbol\ell = W_w \operatorname{vec}(\widehat{\mathbf R}), \qquad W_w\in\mathbb R^{n_r\times(n_r d)}, \\
+\operatorname{mix}(\mathbf R)=(\mathbf R,\mathbf x,\boldsymbol\ell).
+$$<p>$\boldsymbol\ell$ 是代码返回的注入 logits。最终 mixer 此项返回 <code>None</code>。</p>
+<h3 id="combiner-y-injection">combine(R, y, injection)</h3>
+$$
+\mathbf y=\mathcal F(\mathbf x),\qquad
+\mathbf s=2\sigma\!\left(\frac{\boldsymbol\ell}{n_r}\right)
+=2\sigma\!\left(\frac{1}{n_r}\mathbf W_w\operatorname{vec}(\widehat{\mathbf R})\right), \\
+\mathbf R'_i=\mathbf R_i+s_i\mathbf y.
+$$<p><code>injection=None</code> 时取 $s_i=1$。</p>
+<h3 id="combine_and_mixr-y_prev-injection_prev">combine_and_mix(R, y_prev, injection_prev)</h3>
+$$
+\mathbf R'=\operatorname{combine}(\mathbf R,\mathbf y_{\mathrm{prev}},\boldsymbol\ell_{\mathrm{prev}}),\qquad
+(\mathbf R',\mathbf x_{\mathrm{next}},\boldsymbol\ell_{\mathrm{next}})
+=\operatorname{mix}_{\mathrm{next}}(\mathbf R').
+$$<p><code>hc_combine_norm</code> 融合回加与下一子层的 RMSNorm。</p>
+<table>
+	<thead>
+			<tr>
+					<th>算子</th>
+					<th>Launch grid</th>
+					<th>每个 program 的工作</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>grouped_gemma_rmsnorm</code></td>
+					<td>$(Tn_r,)$</td>
+					<td>一个 token 的一路。读取完整 $d$ 维，独立求 RMS，乘增益 $\boldsymbol\gamma_i$（Gemma 实现为 $1+\mathbf w_i$）。</td>
+			</tr>
+			<tr>
+					<td><code>hc_silu</code></td>
+					<td>$(T,)$</td>
+					<td>一个 token 的 $r$ 维向量。逐元素除以 $n_r$，再做 SiLU。</td>
+			</tr>
+			<tr>
+					<td><code>hc_gate_mix</code></td>
+					<td>$(T,\lceil d/512\rceil)$</td>
+					<td>一个 token 的一段 512 维输出。遍历 $n_r$ 路，累加门控后的值，再除以 $n_r$。</td>
+			</tr>
+			<tr>
+					<td><code>hc_combine</code></td>
+					<td>$(T,\lceil d/512\rceil)$</td>
+					<td>一个 token 的一段 512 维，覆盖所有 $n_r$ 路。将同一段 $\mathbf y$ 按各路权重回加。</td>
+			</tr>
+			<tr>
+					<td><code>hc_combine_norm</code></td>
+					<td>$(Tn_r,)$</td>
+					<td>一个 token 的完整一路。回加后先转回 residual dtype，再跨整路求 RMSNorm，同时写出 $\mathbf R'$ 和归一化结果。</td>
+			</tr>
+	</tbody>
+</table>
+<h2 id="qwen-sparse-attentionqsa">Qwen Sparse Attention（QSA）</h2>
+<p>数据流是 <strong>压缩 index K → indexer 打分 → 按 query 选组 → 展开 token 位置 → 主 attention</strong>。indexer 读取压缩 K，主 attention 按选中的位置读取原始 token 的 K/V。</p>
+<h3 id="index-k-压缩与写入">Index K 压缩与写入</h3>
+<p>这两个 kernel 用于分开的 prepare 路径，grid 都是 <code>(T,)</code>，其中 <code>T</code> 是本轮传入的 packed token 行数。实现见 <a href="https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa.py">qsa.py</a>。</p>
+<table>
+	<thead>
+			<tr>
+					<th>Triton kernel</th>
+					<th>Launch grid</th>
+					<th>每个 program 的工作</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>_compress_qsa_groups_kernel</code></td>
+					<td><code>(T,)</code></td>
+					<td>一个 token 行。有效组尾满足 <code>(position + 1) % r == 0</code>，其中 <code>r</code> 是压缩比。读取本轮 raw K 和历史 ring 中的组成员，求均值并输出组首位置。非组尾向临时结果写零。</td>
+			</tr>
+			<tr>
+					<td><code>_store_qsa_rows_kernel</code></td>
+					<td><code>(T,)</code></td>
+					<td>一个输入行。按 <code>slot_mapping</code> 写入指定的物理页和页内位置，无效 slot 跳过。调用方分别用它写入压缩 K、raw K ring 和可选的 RoPE 位置。</td>
+			</tr>
+	</tbody>
+</table>
+<p>组均值经过 RMSNorm 和组首 RoPE 后写入压缩 cache。</p>
+<h3 id="indexer-打分top-k-与展开">Indexer 打分、Top-K 与展开</h3>
+<p>每个 query 对因果可见的压缩组 $g$ 打分，$a_{t,g}=\sum_h\operatorname{ReLU}(\mathbf q_{t,h}^{\mathsf T}\bar{\mathbf k}_g)$。下表中 <code>B</code> 是当前 decode 或 prefill 子批的请求数，<code>W</code> 是 logits 列数，<code>T</code> 是本次 launch 的 query 行数。实现见 <a href="https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py">qsa_indexer.py</a>。</p>
+<table>
+	<thead>
+			<tr>
+					<th>Triton kernel</th>
+					<th>Launch grid</th>
+					<th>每个 program 的工作</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>_qsa_mqa_paged_uniform_kernel</code>（decode）</td>
+					<td><code>(B, ceil(W/(64*G)))</code></td>
+					<td>一个请求的全部 <code>decode_query_len</code> 个 query token 和全部 index Q heads，以及 <code>G</code> 个连续 K tile，每个 tile 64 列。<code>W = page_table.shape[1] * k_cache.shape[1]</code>，<code>G = TILES_PER_PROG</code>，按 grid 规模取 1、2、4 或 8。</td>
+			</tr>
+			<tr>
+					<td><code>_qsa_mqa_paged_prefill_kernel</code></td>
+					<td><code>(B, ceil(min(T,M)/R), ceil(W/1024))</code></td>
+					<td>一个请求在当前 workspace chunk 里的一个 query tile，加最多 16 个连续的 64 列 K tile。<code>M = max_query_len</code>，<code>R = TILE_R</code>，FP8 cache 取 32、BF16 取 64。query tile 通过请求与 chunk 的交集定位。</td>
+			</tr>
+			<tr>
+					<td><code>_expand_qsa_indices_kernel</code></td>
+					<td><code>(T, ceil(U/256))</code></td>
+					<td>一个 query 的一段 256 列输出。把选中组号 <code>g</code> 展开成 <code>g*r + offset</code>，再拼上当前尚未闭合组的 causal tail。<code>U = token_topk + r - 1</code>，由列 tile 0 另写最后一列有效索引数。</td>
+			</tr>
+	</tbody>
+</table>
+<ul>
+<li><strong>Decode 分档。</strong> 令 <code>P = B * ceil(W/64)</code>。当 <code>P &lt; 16384</code>、<code>P &lt; 32768</code>、<code>P &lt; 131072</code> 或更大时，<code>G</code> 依次取 1、2、4、8。</li>
+<li><strong>可见性。</strong> 打分 program 超出请求的 query 范围或当前 query tile 的最大 <code>visible_blocks</code> 时提前退出。写 logits 时再按每个 query 的 <code>visible_blocks</code> 做 mask。</li>
+<li><strong>Prefill workspace。</strong> <code>W</code> 取 <code>ceil(max_seq_len/r)</code> 向上对齐到 64 并受页表容量限制。外层按显存预算切 packed query 行，每个 chunk 都沿用全部 prefill 请求的 <code>B</code>。每个 query 的可见 K 都在同一批 logits 中。</li>
+<li><strong>Top-K。</strong> 打分后调用 CUDA <code>cooperative_topk</code> 或 <code>persistent_topk</code>，每个 query 在可见 logits 列中选 <code>token_topk // r</code> 个组。展开时，query 位置为 <code>p</code> 的尾部从 <code>((p + 1) // r) * r</code> 开始，长度为 <code>(p + 1) % r</code>。索引空位用 <code>-1</code> 填充。</li>
+</ul>
+<h3 id="主-sparse-gqa">主 Sparse GQA</h3>
+<p><code>T</code> 是 query 行数，<code>Hkv</code>、<code>Hq</code> 是当前 TP rank 的 KV 和 Q head 数，<code>S = num_splits</code>。实现见 <a href="https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa.py">qsa.py</a>。</p>
+<table>
+	<thead>
+			<tr>
+					<th>Triton kernel</th>
+					<th>Launch grid</th>
+					<th>每个 program 的工作</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>_qsa_sparse_paged_gqa_splitk_kernel</code></td>
+					<td><code>(T, Hkv, S)</code></td>
+					<td>一个 query、一个 KV head 对应的 <code>Hq/Hkv</code> 个 Q heads、一个 split。通过页表读取选中的原始 K/V，做 online softmax 和加权求和。split <code>s</code> 处理 tile <code>s, s+S, …</code>，每个 tile 有 <code>BLOCK_N</code> 个选中位置。</td>
+			</tr>
+			<tr>
+					<td><code>_qsa_merge_splitk_kernel</code></td>
+					<td><code>(T, Hq)</code></td>
+					<td>一个 query 的一个 Q head。按各 split 的 log-sum-exp 重加权并合并结果，再乘 sigmoid 输出 gate。仅在 <code>S &gt; 1</code> 时启动。</td>
+			</tr>
+	</tbody>
+</table>
+<p><code>_select_config()</code> 按 GPU、cache dtype 和 <code>T * Hkv</code> 选择 <code>BLOCK_N</code>、目标 splits 和每个 program 的 warp 数。部分大 batch 档位区分 prefill 与 decode。实际 <code>S = min(target_splits, ceil(selection_width / BLOCK_N))</code>，每行再用最后一列有效计数限制 tile 循环。<code>S=1</code> 时主 kernel 直接应用输出 gate 并写结果。</p>
+<h3 id="融合-prepare">融合 prepare</h3>
+<p><a href="https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py"><code>qsa_prepare()</code></a> 在一次 Triton launch 中准备 indexer 的 Q 和 K，也准备主 attention 的 Q、gate 和 K/V cache。index Q 写入 <code>q_out</code>，主 Q 和 gate 作为 <code>(main_q_out, main_gate_out)</code> 返回。打分、Top-K 和主 Sparse GQA 随后执行。</p>
+<p>设 <code>T</code> 为本轮 token 数，<code>Hi</code> 为 index Q head 数，<code>Hq</code>、<code>Hkv</code> 为当前 TP rank 的主 Q、KV head 数。<code>_qsa_prepare_kernel</code> 把三类任务排在同一个一维 grid，每个 program 用 1 个 warp。</p>
+<div class="highlight"><pre tabindex="0" style="color:#272822;background-color:#fafafa;-moz-tab-size:4;-o-tab-size:4;tab-size:4;-webkit-text-size-adjust:none;"><code class="language-text" data-lang="text"><span style="display:flex;"><span>K = k_work_metadata.shape[0]
+</span></span><span style="display:flex;"><span>Q = ceil(T / TILE_T_Q) * ceil(Hi / TILE_H_Q)
+</span></span><span style="display:flex;"><span>M = T * (Hq + Hkv)
+</span></span><span style="display:flex;"><span>grid = (K + Q + M,)
+</span></span></code></pre></div><table>
+	<thead>
+			<tr>
+					<th><code>program_id(0)</code> 范围</th>
+					<th>任务</th>
+					<th>每个 program 的工作</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>[0, K)</code></td>
+					<td>Index K</td>
+					<td>按 <code>k_work_metadata[pid] = (request, work_in_request)</code> 找到压缩组。从本轮 raw K 和历史 ring 读组成员，求均值、做 RMSNorm 和组首 RoPE，直接写压缩 K cache。每个请求的第 0 项还把本轮末尾保留的 raw K 和可选的 RoPE 位置写进 ring。</td>
+			</tr>
+			<tr>
+					<td><code>[K, K+Q)</code></td>
+					<td>Index Q</td>
+					<td>处理一个 <code>TILE_T_Q × TILE_H_Q</code> 的 token/head tile，各向量做 RMSNorm 和 RoPE 后写 <code>q_out</code>。<code>TILE_T_Q=2</code>，<code>TILE_H_Q</code> 在 <code>T&lt;=4096</code> 时取 2，否则取 4。</td>
+			</tr>
+			<tr>
+					<td><code>[K+Q, K+Q+M)</code></td>
+					<td>主 Q / KV</td>
+					<td>一个 token 的一个主 Q head 或 KV head。Q program 做 RMSNorm 和 RoPE，并复制对应的 gate logits。KV program 对 K 做 RMSNorm 和 RoPE，再按 <code>slot_mapping</code> 把 K 和 V 写入同一槽位。</td>
+			</tr>
+	</tbody>
+</table>
+<p><code>K</code> 是任务表的容量。每个非空请求生成 <code>max(本轮完成的压缩组数, 1)</code> 项，即使没有闭合组也要保留一项写 raw K ring。填充项的 <code>request=-1</code>，program 直接退出。只有首个压缩组可能读取历史 ring，同一个 program 用 <code>tl.debug_barrier()</code> 把这些读取和之后的 ring 回写隔开。</p>
+
+                    
+                    <HR width="100%" id="EOF">
+		    <p style="color:#777;">最后修改于 2026-12-20</p>
+                    
+                </div>
+            </div>
+            
+            
+            <nav class="post-pagination">
+
+                
+                <a class="newer-posts" href="/life/reading_2026/">
+			下回<br>读书 2026
+                </a>
+                
+                
+                
+                <a class="older-posts" href="/llm/matmul/">
+			上回<br>CUDA Matmul (draft)
+                </a>
+                
+            </nav>
+            <div class="post-comment-wrapper">
+                
+
+
+
+
+
+
+
+
+
+
+
+
+            </div>
+        </div>
+    </div>
+
+
+                    </div>
+            </div><div id="sideContainer" class="side-container">
+    
+    <a class="a-block nav-head false" href="https://zhixuan-zxli.github.io/">
+    
+        <div class="nav-title">
+            Zhixuan&#39;s Blog
+        </div>
+        
+    </a>
+
+    <div class="nav-link-list">
+        
+        
+            
+            
+            
+                
+            
+            
+            
+            <a class="a-block nav-link-item active" href="/llm">
+                大模型
+            </a>
+            
+        
+            
+            
+            
+            
+            
+            <a class="a-block nav-link-item false" href="/life">
+                生活随记
+            </a>
+            
+        
+    </div>
+
+    
+
+    <div class="nav-footer">
+        
+Hugo Theme <a href="https://github.com/amazingrise/hugo-theme-diary">Diary</a> by <a href="https://risehere.net/">Rise</a>
+<br>
+移植自 <a href="https://mak1t0.cc/" target="_blank" rel="noreferrer noopener">Makito</a>'s <a href="https://github.com/SumiMakito/hexo-theme-journal/" target="_blank" rel="noreferrer noopener">Journal.</a> <br>
+<br>
+
+&copy;
+	
+	2026 Zhixuan&#39;s Blog
+	
+
+    </div>
+    
+</div><div id="extraContainer" class="extra-container">
+    <div class="toc-wrapper">
+        
+
+        
+    </div>
+    <div class="pagination">
+        <a id="globalBackToTop" class="pagination-action animated-visibility" href="#top"
+            :class="{ invisible: scrollY == 0 }">
+            <i class="material-icons pagination-action-icon">
+                keyboard_arrow_up
+            </i>
+        </a>
+        
+        <a type="button" class="pagination-action" id="darkModeToggleButton">
+            <span class="material-icons pagination-action-icon" id="darkModeToggleIcon">
+                dark_mode
+            </span>
+        </a>
+        
+        
+    </div>
+</div>
+
+<div id="single-column-footer">
+Hugo Theme <a href="https://github.com/amazingrise/hugo-theme-diary">Diary</a> by <a href="https://risehere.net/">Rise</a>
+<br>
+移植自 <a href="https://mak1t0.cc/" target="_blank" rel="noreferrer noopener">Makito</a>'s <a href="https://github.com/SumiMakito/hexo-theme-journal/" target="_blank" rel="noreferrer noopener">Journal.</a> <br>
+<br>
+
+&copy;
+	
+	2026 Zhixuan&#39;s Blog
+	
+</div>
+            </div>
+    
+    <script src="/js/journal.js"></script></body>
+</html>

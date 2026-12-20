@@ -272,9 +272,9 @@
 <li>在<code>ldmatrix.m8n8</code>的场景下，8列占用4个bank，遍历8列相当于遍历 bit2 - bit 3</li>
 <li>如果一次<code>ldmatrix.n8</code>要用满32 banks，就需要行变量来遍历 bit 4 - bit 6，也就是8行</li>
 </ul>
-<pre tabindex="0"><code>[ bit9…bit7 ] [ bit6…bit4 ] [ bit3 bit2 ] [ bit1 bit0 ]
-  行号低3位     16B块位置      块内32位字号    字内字节
-              └── bank编号 bit6…bit2 ───┘
+<pre tabindex="0"><code>[ bit9…bit7 ] [ bit6 ... bit4 ] [ bit3 bit2 ] [ bit1 bit0 ]
+  行号低3位        16B块位置        块内32位字号    字内字节
+              └── bank编号 bit6 ... bit2 ───┘
 </code></pre><style>
 .post .post-head-wrapper[style*="gemm-hierarchy-with-epilogue.png"] {
     background-color: #fff;
@@ -300,8 +300,8 @@
             <nav class="post-pagination">
 
                 
-                <a class="newer-posts" href="/life/reading_2026/">
-			下回<br>读书 2026
+                <a class="newer-posts" href="/llm/qwen38-flash-next-qsa/">
+			下回<br>Qwen 4
                 </a>
                 
                 

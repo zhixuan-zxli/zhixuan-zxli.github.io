@@ -6,9 +6,173 @@
     <description>Recent content in 至轩的博客 on Zhixuan&#39;s Blog</description>
     <generator>Hugo -- gohugo.io</generator>
     <language>zh</language>
-    <lastBuildDate>Sat, 28 Nov 2026 00:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sun, 20 Dec 2026 00:00:00 +0000</lastBuildDate>
     
         <atom:link href="https://zhixuan-zxli.github.io/index.xml" rel="self" type="application/rss+xml" />
+    
+    
+    
+        <item>
+        <title>MoE流程总结（Routing/DispatchCombine）</title>
+        <link>https://zhixuan-zxli.github.io/llm/moe/</link>
+        <pubDate>Tue, 08 Sep 2026 00:00:00 +0000</pubDate>
+        
+        <guid>https://zhixuan-zxli.github.io/llm/moe/</guid>
+        <description>Zhixuan&#39;s Blog https://zhixuan-zxli.github.io/llm/moe/ -&lt;h2 id=&#34;_forward_allgather&#34;&gt;&lt;code&gt;_forward_allgather&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;本文只描述 &lt;code&gt;_is_quant == False&lt;/code&gt; 的 BF16
+&lt;code&gt;AllGather → MoE → ReduceScatter&lt;/code&gt; 路径。&lt;/p&gt;
+&lt;h3 id=&#34;shape-符号&#34;&gt;Shape 符号&lt;/h3&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;符号&lt;/th&gt;
+					&lt;th&gt;含义&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;T_local&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;当前 EP rank 输入的 token 数&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;T&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;AllGather 后 routed experts 实际处理的 token 数，&lt;code&gt;T = T_local * ep_size&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;H&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;hidden_size&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;I&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;moe_intermediate_size&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;E&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;routed expert 总数&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;E_local&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;当前 EP rank 持有的 physical expert 数&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;K&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;每个 token 选择的 expert 数，即 &lt;code&gt;top_k&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;M&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;routing 展开后的总行数，&lt;code&gt;M = T * K&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;A&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;当前 EP rank 的有效 expert-token assignment 数，&lt;code&gt;A = sum(expert_tokens) &amp;lt;= M&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;h3 id=&#34;流程图&#34;&gt;流程图&lt;/h3&gt;
+&lt;pre tabindex=&#34;0&#34;&gt;&lt;code class=&#34;language-mermaid&#34; data-lang=&#34;mermaid&#34;&gt;flowchart TD
+    IN[&amp;#34;输入 hidden_states&amp;lt;br/&amp;gt;BF16 [T_local, H]&amp;lt;br/&amp;gt;Gate 可选用 FP32 副本 [T_local, H]&amp;#34;]
+    IN --&amp;gt; SAVE[&amp;#34;保留 shared_input&amp;lt;br/&amp;gt;BF16 [T_local, H]&amp;#34;]
+    IN --&amp;gt; GATE[&amp;#34;Gate&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; router_logits [T_local, E]&amp;#34;]
+    GATE --&amp;gt; TOPK[&amp;#34;npu_moe_gating_top_k&amp;lt;br/&amp;gt;logits [T_local, E]&amp;lt;br/&amp;gt;-&amp;gt; topk_weights / topk_ids [T_local, K]&amp;#34;]
+
+    TOPK --&amp;gt; AG[&amp;#34;EP AllGather&amp;lt;br/&amp;gt;hidden_states: [T_local, H] -&amp;gt; [T, H]&amp;lt;br/&amp;gt;weights / ids: [T_local, K] -&amp;gt; [T, K]&amp;lt;br/&amp;gt;T = T_local * ep_size&amp;#34;]
+
+    AG --&amp;gt; INIT[&amp;#34;npu_moe_init_routing_v2&amp;lt;br/&amp;gt;输入: hidden_states [T, H], topk_ids [T, K]&amp;lt;br/&amp;gt;输出: sorted_tokens [M, H]&amp;lt;br/&amp;gt;expanded_x_idx [M]&amp;lt;br/&amp;gt;expert_tokens [E_local]&amp;#34;]
+    INIT --&amp;gt; GMM1[&amp;#34;GroupedMatMul 1（gate/up projection）&amp;lt;br/&amp;gt;BF16 [M, H] -&amp;gt; BF16 [M, 2I]&amp;#34;]
+    GMM1 --&amp;gt; ACT[&amp;#34;npu_swiglu&amp;lt;br/&amp;gt;BF16 [M, 2I] -&amp;gt; BF16 [M, I]&amp;#34;]
+    ACT --&amp;gt; GMM2[&amp;#34;GroupedMatMul 2（down projection）&amp;lt;br/&amp;gt;BF16 [M, I] -&amp;gt; BF16 [M, H]&amp;#34;]
+    GMM2 --&amp;gt; FINAL[&amp;#34;npu_moe_finalize_routing&amp;lt;br/&amp;gt;输入: expert rows [M, 1, H]&amp;lt;br/&amp;gt;weights / ids [T, K], index [M]&amp;lt;br/&amp;gt;输出: moe_output [T, H]&amp;#34;]
+
+    FINAL --&amp;gt; RS[&amp;#34;EP ReduceScatter&amp;lt;br/&amp;gt;[T, H] -&amp;gt; [T / ep_size, H]&amp;lt;br/&amp;gt;= routed_output [T_local, H]&amp;#34;]
+
+    SAVE -. &amp;#34;可在 side_stream 上并行&amp;#34; .-&amp;gt; SHARED[&amp;#34;Shared experts&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; shared_output [T_local, H]&amp;#34;]
+    RS --&amp;gt; ADD[&amp;#34;逐元素相加&amp;lt;br/&amp;gt;routed_output + shared_output&amp;#34;]
+    SHARED --&amp;gt; ADD
+    ADD --&amp;gt; OUT[&amp;#34;result [T_local, H]&amp;#34;]
+&lt;/code&gt;&lt;/pre&gt;&lt;h3 id=&#34;关键点&#34;&gt;关键点&lt;/h3&gt;
+&lt;ol&gt;
+&lt;li&gt;Gate 和 TopK 在 AllGather &lt;strong&gt;之前&lt;/strong&gt;执行，所以最初的 &lt;code&gt;router_logits&lt;/code&gt;、&lt;code&gt;topk_weights&lt;/code&gt; 和 &lt;code&gt;topk_ids&lt;/code&gt; 第一维都是 &lt;code&gt;T_local&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;Routed 分支先将输入和 routing 信息 AllGather 到 &lt;code&gt;[T, ...]&lt;/code&gt;，完成专家计算后再 ReduceScatter 回 &lt;code&gt;[T_local, H]&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;npu_moe_init_routing_v2&lt;/code&gt; 分配 &lt;code&gt;M = T*K&lt;/code&gt; 行，但当前 rank 只计算前 &lt;code&gt;A = sum(expert_tokens)&lt;/code&gt; 个有效行。&lt;code&gt;expert_tokens: [E_local]&lt;/code&gt; 同时表示后续 GroupedMatMul 的每组行数。&lt;/li&gt;
+&lt;li&gt;Shared expert 始终使用未 AllGather 的 &lt;code&gt;shared_input: [T_local, H]&lt;/code&gt;；开启 side stream 时，它可以与 routed expert 路径重叠，汇合前通过 event 同步。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;h2 id=&#34;_forward_dispatch_combinesingle-batch&#34;&gt;&lt;code&gt;_forward_dispatch_combine&lt;/code&gt;（single batch）&lt;/h2&gt;
+&lt;p&gt;本文只描述 &lt;code&gt;_is_quant == False&lt;/code&gt; 且 &lt;code&gt;T_local &amp;lt;= max_batch_size&lt;/code&gt; 的 BF16
+single-batch 路径；当前代码中的 &lt;code&gt;max_batch_size = 128&lt;/code&gt;，不涉及切片和
+&lt;code&gt;torch.cat&lt;/code&gt;。&lt;/p&gt;
+&lt;h3 id=&#34;shape-符号-1&#34;&gt;Shape 符号&lt;/h3&gt;
+&lt;table&gt;
+	&lt;thead&gt;
+			&lt;tr&gt;
+					&lt;th&gt;符号&lt;/th&gt;
+					&lt;th&gt;含义&lt;/th&gt;
+			&lt;/tr&gt;
+	&lt;/thead&gt;
+	&lt;tbody&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;T_local&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;当前 EP rank 输入及最终输出的 token 数，single-batch 下 &lt;code&gt;T_local &amp;lt;= 128&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;H&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;hidden_size&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;I&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;&lt;code&gt;moe_intermediate_size&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;E&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;routed expert 总数&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;E_local&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;当前 EP rank 持有的 physical expert 数&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;K&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;每个 token 选择的 expert 数，即 &lt;code&gt;top_k&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;D&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;Dispatch 在当前 rank 分配的接收缓冲区行数；&lt;code&gt;torch_npu&lt;/code&gt; 文档将其记为 &lt;code&gt;A&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+			&lt;tr&gt;
+					&lt;td&gt;&lt;code&gt;V&lt;/code&gt;&lt;/td&gt;
+					&lt;td&gt;当前 rank 实际收到的有效 expert-token assignment 数，&lt;code&gt;V = sum(expert_tokens) &amp;lt;= D&lt;/code&gt;&lt;/td&gt;
+			&lt;/tr&gt;
+	&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;h3 id=&#34;流程图-1&#34;&gt;流程图&lt;/h3&gt;
+&lt;pre tabindex=&#34;0&#34;&gt;&lt;code class=&#34;language-mermaid&#34; data-lang=&#34;mermaid&#34;&gt;flowchart TD
+    IN[&amp;#34;输入 hidden_states&amp;lt;br/&amp;gt;BF16 [T_local, H]，T_local &amp;lt;= 128&amp;lt;br/&amp;gt;Gate 可选用 FP32 副本 [T_local, H]&amp;#34;]
+    IN --&amp;gt; SAVE[&amp;#34;保留 shared_input&amp;lt;br/&amp;gt;BF16 [T_local, H]&amp;#34;]
+    IN --&amp;gt; GATE[&amp;#34;Gate&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; router_logits [T_local, E]&amp;#34;]
+    GATE --&amp;gt; TOPK[&amp;#34;npu_moe_gating_top_k&amp;lt;br/&amp;gt;logits [T_local, E]&amp;lt;br/&amp;gt;-&amp;gt; topk_weights / topk_ids [T_local, K]&amp;#34;]
+    TOPK --&amp;gt; MASK[&amp;#34;获取可选 x_active_mask&amp;lt;br/&amp;gt;[T_local] 或 [T_local, K]&amp;#34;]
+
+    MASK --&amp;gt; DISPATCH[&amp;#34;npu_moe_distribute_dispatch_v2&amp;lt;br/&amp;gt;输入: x [T_local, H], expert_ids [T_local, K]&amp;lt;br/&amp;gt;quant_mode = 0，执行 EP 通信和 expert 排序&amp;lt;br/&amp;gt;输出: expand_x [D, H]&amp;lt;br/&amp;gt;expand_idx [D * 128]&amp;lt;br/&amp;gt;expert_token_nums [E_local]&amp;lt;br/&amp;gt;ep_recv_counts / tp_recv_counts（一维通信元数据）&amp;#34;]
+    DISPATCH --&amp;gt; COUNTS[&amp;#34;expert_token_nums 转为 INT64&amp;lt;br/&amp;gt;expert_tokens [E_local]&amp;lt;br/&amp;gt;V = sum(expert_tokens)&amp;#34;]
+    COUNTS --&amp;gt; GMM1[&amp;#34;GroupedMatMul 1（gate/up projection）&amp;lt;br/&amp;gt;BF16 [D, H] -&amp;gt; BF16 [D, 2I]&amp;lt;br/&amp;gt;前 V 行为有效 expert rows&amp;#34;]
+    GMM1 --&amp;gt; ACT[&amp;#34;npu_swiglu&amp;lt;br/&amp;gt;BF16 [D, 2I] -&amp;gt; BF16 [D, I]&amp;#34;]
+    ACT --&amp;gt; GMM2[&amp;#34;GroupedMatMul 2（down projection）&amp;lt;br/&amp;gt;BF16 [D, I] -&amp;gt; BF16 [D, H]&amp;#34;]
+    GMM2 --&amp;gt; COMBINE[&amp;#34;npu_moe_distribute_combine_v2&amp;lt;br/&amp;gt;输入: expert output [D, H]&amp;lt;br/&amp;gt;ids / weights [T_local, K]&amp;lt;br/&amp;gt;expand_idx [D * 128] + Dispatch 通信元数据&amp;lt;br/&amp;gt;执行反向 EP 通信、unpermute、加权求和&amp;lt;br/&amp;gt;输出: moe_output [T_local, H]&amp;#34;]
+
+    SAVE -. &amp;#34;可在 side_stream 上并行&amp;#34; .-&amp;gt; SHARED[&amp;#34;Shared experts&amp;lt;br/&amp;gt;[T_local, H] -&amp;gt; shared_output [T_local, H]&amp;#34;]
+    COMBINE --&amp;gt; ADD[&amp;#34;逐元素相加&amp;lt;br/&amp;gt;moe_output + shared_output&amp;#34;]
+    SHARED --&amp;gt; ADD
+    ADD --&amp;gt; OUT[&amp;#34;final_output [T_local, H]&amp;#34;]
+&lt;/code&gt;&lt;/pre&gt;&lt;h3 id=&#34;关键点-1&#34;&gt;关键点&lt;/h3&gt;
+&lt;ol&gt;
+&lt;li&gt;Dispatch 前所有 tensor 都保持本地 token 维度：&lt;code&gt;hidden_states: [T_local, H]&lt;/code&gt;，&lt;code&gt;topk_weights/topk_ids: [T_local, K]&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;npu_moe_distribute_dispatch_v2&lt;/code&gt; 同时完成跨 EP 通信和按本地 expert 排序。&lt;code&gt;expand_x: [D, H]&lt;/code&gt; 是容量为 &lt;code&gt;D&lt;/code&gt; 的接收缓冲区，实际参与 GMM 的行数由 &lt;code&gt;expert_tokens: [E_local]&lt;/code&gt; 给出，即 &lt;code&gt;V = sum(expert_tokens)&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;expand_idx&lt;/code&gt;、&lt;code&gt;ep_recv_counts&lt;/code&gt; 和 &lt;code&gt;tp_recv_counts&lt;/code&gt; 是 Dispatch/Combine 配套使用的通信元数据；业务代码只负责原样传回 Combine，不依赖其具体内容。&lt;/li&gt;
+&lt;li&gt;两次 GroupedMatMul 和 SwiGLU 都保持 Dispatch 缓冲区的第一维 &lt;code&gt;D&lt;/code&gt;；有效的前 &lt;code&gt;V&lt;/code&gt; 行按 &lt;code&gt;expert_tokens&lt;/code&gt; 分组计算。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;npu_moe_distribute_combine_v2&lt;/code&gt; 沿 Dispatch 路径反向通信，将 &lt;code&gt;[D, H]&lt;/code&gt; 的 expert 输出 unpermute，并使用 &lt;code&gt;[T_local, K]&lt;/code&gt; 的权重合并为 &lt;code&gt;[T_local, H]&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;Shared expert 始终处理本地 &lt;code&gt;[T_local, H]&lt;/code&gt;，开启 side stream 时可与整个 &lt;code&gt;gating -&amp;gt; dispatch -&amp;gt; GMM -&amp;gt; combine&lt;/code&gt; 路径重叠。&lt;/li&gt;
+&lt;/ol&gt;
+- https://zhixuan-zxli.github.io/llm/moe/ - </description>
+        </item>
     
     
     
